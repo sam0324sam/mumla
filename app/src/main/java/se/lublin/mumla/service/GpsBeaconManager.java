@@ -20,6 +20,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.Log;
 
 import androidx.core.content.ContextCompat;
@@ -62,6 +63,7 @@ public class GpsBeaconManager {
     public static final long CRITICAL_BATTERY_INTERVAL_MS = 30 * 60 * 1000L;
     public static final long MAX_COLD_BACKOFF_INTERVAL_MS = 15 * 60 * 1000L;
     public static final long XTRA_INJECTION_INTERVAL_MS = 6 * 3600 * 1000L;
+    public static final long EPHEMERIS_STALE_MS = 2 * 3600 * 1000L;
     public static final long INITIAL_DELAY_MS = 15 * 1000L;
     public static final long WIFI_LOST_RETRY_DELAY_MS = 10 * 1000L;
     public static final long GPS_FIX_TIMEOUT_MS = 45 * 1000L;
@@ -88,7 +90,10 @@ public class GpsBeaconManager {
     private boolean mStarted = false;
 
     private Location mLastAccurateLocation;
+    private long mLastGpsFixElapsedMs = 0L;
     private String mLastFixBssid;
+    private String mIndoorWifiFailBssid;
+    private int mIndoorWifiFailCount = 0;
     private int mConsecutiveColdFailures = 0;
     private long mLastXtraInjectionMs = 0L;
     private boolean mOutdoorStationary = false;
@@ -110,6 +115,25 @@ public class GpsBeaconManager {
     private int mPeakVisibleSats = 0;
     private int mPeakUsedSats = 0;
     private ConnectivityManager.NetworkCallback mWifiNetworkCallback;
+    private ConnectivityManager.NetworkCallback mInternetNetworkCallback;
+
+    private final Runnable mWifiLostRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!mStarted || isWifiConnected()) return;
+            mHadWifi = false;
+            Log.i(TAG, "Wi-Fi lost for 10s (likely moved outdoors); resetting backoff and triggering GPS fix.");
+            mConsecutiveColdFailures = 0;
+            mWifiStationary = false;
+            mIndoorWifiFailCount = 0;
+            mIndoorWifiFailBssid = null;
+            if (isEphemerisStale()) {
+                mLastXtraInjectionMs = 0L;
+            }
+            mMainHandler.removeCallbacks(mPeriodicBeaconRunnable);
+            mMainHandler.post(mPeriodicBeaconRunnable);
+        }
+    };
 
     private final Runnable mPeriodicBeaconRunnable = new Runnable() {
         @Override
@@ -152,7 +176,7 @@ public class GpsBeaconManager {
         }
         mStarted = true;
         mHadWifi = isWifiConnected();
-        registerWifiTransitionCallback();
+        registerNetworkCallbacks();
         Log.i(TAG, "GpsBeaconManager started (HTTP Hub mode, queued=" + mPendingQueue.size() + ", wifi=" + mHadWifi + ")");
         mMainHandler.removeCallbacks(mPeriodicBeaconRunnable);
         mMainHandler.postDelayed(mPeriodicBeaconRunnable, INITIAL_DELAY_MS);
@@ -162,58 +186,79 @@ public class GpsBeaconManager {
     public synchronized void stop() {
         if (!mStarted) return;
         mStarted = false;
-        unregisterWifiTransitionCallback();
+        unregisterNetworkCallbacks();
         mMainHandler.removeCallbacksAndMessages(null);
         cancelActiveFix();
         mService = null;
         Log.i(TAG, "GpsBeaconManager stopped.");
     }
 
-    private void registerWifiTransitionCallback() {
+    private void registerNetworkCallbacks() {
         try {
             ConnectivityManager cm = (ConnectivityManager) mContext.getSystemService(Context.CONNECTIVITY_SERVICE);
             if (cm == null) return;
-            NetworkRequest req = new NetworkRequest.Builder()
+
+            NetworkRequest wifiReq = new NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                     .build();
             mWifiNetworkCallback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
                     mHadWifi = true;
+                    mMainHandler.removeCallbacks(mWifiLostRunnable);
                 }
 
                 @Override
                 public void onLost(Network network) {
                     if (!mStarted || !mHadWifi) return;
-                    mHadWifi = false;
-                    mMainHandler.post(() -> {
-                        if (!mStarted || isWifiConnected()) return;
-                        Log.i(TAG, "Wi-Fi lost (likely moved outdoors); resetting cold backoff and scheduling GPS fix in 10s.");
-                        mConsecutiveColdFailures = 0;
-                        mWifiStationary = false;
-                        if (mLastAccurateLocation == null) {
-                            mLastXtraInjectionMs = 0L;
-                        }
-                        mMainHandler.removeCallbacks(mPeriodicBeaconRunnable);
-                        mMainHandler.postDelayed(mPeriodicBeaconRunnable, WIFI_LOST_RETRY_DELAY_MS);
-                    });
+                    mMainHandler.removeCallbacks(mWifiLostRunnable);
+                    mMainHandler.postDelayed(mWifiLostRunnable, WIFI_LOST_RETRY_DELAY_MS);
                 }
             };
-            cm.registerNetworkCallback(req, mWifiNetworkCallback);
+            cm.registerNetworkCallback(wifiReq, mWifiNetworkCallback);
+
+            NetworkRequest internetReq = new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build();
+            mInternetNetworkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    if (!mStarted) return;
+                    boolean hasPending;
+                    synchronized (mQueueLock) {
+                        hasPending = !mPendingQueue.isEmpty();
+                    }
+                    if (hasPending) {
+                        flushPendingQueueAsync();
+                    }
+                }
+            };
+            cm.registerNetworkCallback(internetReq, mInternetNetworkCallback);
         } catch (Exception e) {
-            Log.w(TAG, "Failed to register Wi-Fi transition callback: " + e.getMessage());
+            Log.w(TAG, "Failed to register network callbacks: " + e.getMessage());
         }
     }
 
-    private void unregisterWifiTransitionCallback() {
-        if (mWifiNetworkCallback == null) return;
-        try {
-            ConnectivityManager cm = (ConnectivityManager) mContext.getSystemService(Context.CONNECTIVITY_SERVICE);
-            if (cm != null) {
-                cm.unregisterNetworkCallback(mWifiNetworkCallback);
-            }
-        } catch (Exception ignored) {}
-        mWifiNetworkCallback = null;
+    private void unregisterNetworkCallbacks() {
+        ConnectivityManager cm = (ConnectivityManager) mContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (mWifiNetworkCallback != null) {
+            try {
+                if (cm != null) cm.unregisterNetworkCallback(mWifiNetworkCallback);
+            } catch (Exception ignored) {}
+            mWifiNetworkCallback = null;
+        }
+        if (mInternetNetworkCallback != null) {
+            try {
+                if (cm != null) cm.unregisterNetworkCallback(mInternetNetworkCallback);
+            } catch (Exception ignored) {}
+            mInternetNetworkCallback = null;
+        }
+    }
+
+    private boolean isEphemerisStale() {
+        return mLastAccurateLocation == null
+                || mLastGpsFixElapsedMs == 0L
+                || (SystemClock.elapsedRealtime() - mLastGpsFixElapsedMs) >= EPHEMERIS_STALE_MS;
     }
 
     private boolean isWifiConnected() {
@@ -271,14 +316,14 @@ public class GpsBeaconManager {
             if (mLatestBatteryPercent <= 10) return CRITICAL_BATTERY_INTERVAL_MS;
             if (mLatestBatteryPercent <= 20) return LOW_BATTERY_INTERVAL_MS;
         }
-        if (mLastAccurateLocation == null && mConsecutiveColdFailures > 0) {
-            return Math.min(BEACON_INTERVAL_MS * (mConsecutiveColdFailures + 1), MAX_COLD_BACKOFF_INTERVAL_MS);
-        }
         if (mWifiStationary) {
             boolean batterySteady = mLastReportedBatteryPercent >= 0
                     && Math.abs(mLatestBatteryPercent - mLastReportedBatteryPercent) < 2
                     && mLatestIsCharging == mLastReportedIsCharging;
             return batterySteady ? STATIONARY_WIFI_DEEP_INTERVAL_MS : STATIONARY_OUTDOOR_INTERVAL_MS;
+        }
+        if (mConsecutiveColdFailures > 0) {
+            return Math.min(BEACON_INTERVAL_MS * (mConsecutiveColdFailures + 1), MAX_COLD_BACKOFF_INTERVAL_MS);
         }
         if (mOutdoorStationary) {
             return STATIONARY_OUTDOOR_INTERVAL_MS;
@@ -349,8 +394,9 @@ public class GpsBeaconManager {
         mPeakUsedSats = 0;
 
         boolean wifiConnected = isWifiConnected();
+        boolean staleEphemeris = isEphemerisStale();
         long timeoutMs;
-        if (mLastAccurateLocation == null) {
+        if (staleEphemeris) {
             timeoutMs = (!wifiConnected && mConsecutiveColdFailures < 3)
                     ? GPS_OUTDOOR_COLD_FIX_TIMEOUT_MS
                     : GPS_COLD_FIX_TIMEOUT_MS;
@@ -359,8 +405,8 @@ public class GpsBeaconManager {
         }
 
         Log.i(TAG, "Starting location fix (gps=" + gpsEnabled + ", net=" + netEnabled
-                + ", wifi=" + wifiConnected + ", timeout=" + (timeoutMs / 1000L)
-                + "s, coldFailures=" + mConsecutiveColdFailures + ")");
+                + ", wifi=" + wifiConnected + ", stale=" + staleEphemeris
+                + ", timeout=" + (timeoutMs / 1000L) + "s, coldFailures=" + mConsecutiveColdFailures + ")");
 
         acquireFixWakeLock(timeoutMs + 10_000L);
 
@@ -416,14 +462,16 @@ public class GpsBeaconManager {
             if (mActiveCoarseGpsFix != null) {
                 onFixResolved(mActiveCoarseGpsFix, "GPS粗略", reasonTag);
             } else if (mActiveNetworkFix != null) {
+                mConsecutiveColdFailures++;
+                recordIndoorWifiGpsFailure();
                 onFixResolved(mActiveNetworkFix, "網路定位", reasonTag);
             } else {
+                mConsecutiveColdFailures++;
+                recordIndoorWifiGpsFailure();
                 Location fallback = getBestLastKnownLocation(lm);
                 if (fallback != null) {
-                    mConsecutiveColdFailures++;
                     onFixResolved(fallback, "最後已知", reasonTag);
                 } else {
-                    mConsecutiveColdFailures++;
                     Log.w(TAG, "GPS fix timed out with no fallback (coldFailures=" + mConsecutiveColdFailures
                             + ", sats=" + mPeakUsedSats + "/" + mPeakVisibleSats + ")");
                     cancelActiveFix();
@@ -431,6 +479,27 @@ public class GpsBeaconManager {
             }
         };
         mMainHandler.postDelayed(mFixTimeoutRunnable, timeoutMs);
+    }
+
+    private void recordIndoorWifiGpsFailure() {
+        String curBssid = getCurrentWifiBssid();
+        if (curBssid == null) {
+            mIndoorWifiFailCount = 0;
+            mIndoorWifiFailBssid = null;
+            return;
+        }
+        if (curBssid.equals(mIndoorWifiFailBssid)) {
+            mIndoorWifiFailCount++;
+        } else {
+            mIndoorWifiFailBssid = curBssid;
+            mIndoorWifiFailCount = 1;
+        }
+        if (mIndoorWifiFailCount >= 2 && mLastAccurateLocation != null) {
+            mLastFixBssid = curBssid;
+            mWifiStationary = true;
+            Log.i(TAG, "Indoors on Wi-Fi (" + curBssid + ") after " + mIndoorWifiFailCount
+                    + " GPS timeouts; enabling stationary Wi-Fi gating.");
+        }
     }
 
     private void acquireFixWakeLock(long maxDurationMs) {
@@ -491,7 +560,7 @@ public class GpsBeaconManager {
     }
 
     private void onFixResolved(Location loc, String sourceTag, String reasonTag) {
-        boolean wasColdBackoff = (mLastAccurateLocation == null && mConsecutiveColdFailures > 0);
+        boolean wasColdBackoff = (mConsecutiveColdFailures > 0);
         int usedSats = mPeakUsedSats;
         int visibleSats = mPeakVisibleSats;
         cancelActiveFix();
@@ -500,6 +569,8 @@ public class GpsBeaconManager {
                 + ", sats=" + usedSats + "/" + visibleSats + ")");
         if ("GPS".equals(sourceTag) || "GPS粗略".equals(sourceTag)) {
             mConsecutiveColdFailures = 0;
+            mIndoorWifiFailCount = 0;
+            mIndoorWifiFailBssid = null;
             if (mLastAccurateLocation != null) {
                 float dist = mLastAccurateLocation.distanceTo(loc);
                 mOutdoorStationary = dist < STATIONARY_DISTANCE_METERS;
@@ -507,6 +578,7 @@ public class GpsBeaconManager {
                 mOutdoorStationary = false;
             }
             mLastAccurateLocation = new Location(loc);
+            mLastGpsFixElapsedMs = SystemClock.elapsedRealtime();
             mLastFixBssid = getCurrentWifiBssid();
             if (wasColdBackoff && mStarted) {
                 long nextIntervalMs = computeNextBeaconIntervalMs();
@@ -623,10 +695,7 @@ public class GpsBeaconManager {
             int code = conn.getResponseCode();
             if (code >= 200 && code < 300) {
                 synchronized (mQueueLock) {
-                    int removeCount = Math.min(batch.size(), mPendingQueue.size());
-                    for (int i = 0; i < removeCount; i++) {
-                        mPendingQueue.remove(0);
-                    }
+                    mPendingQueue.removeAll(batch);
                     savePendingQueueLocked();
                 }
                 Log.i(TAG, "Uploaded " + batch.size() + " GPS point(s) to " + endpoint + " (HTTP " + code + ")");
