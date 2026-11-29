@@ -114,6 +114,9 @@ public class GpsBeaconManager {
     private Object mGnssStatusCallback; // GnssStatus.Callback on API 24+
     private int mPeakVisibleSats = 0;
     private int mPeakUsedSats = 0;
+    private int mPeakSignalSats = 0;
+    private int mPeakEphSats = 0;
+    private float mPeakMaxCn0 = 0f;
     private ConnectivityManager.NetworkCallback mWifiNetworkCallback;
     private ConnectivityManager.NetworkCallback mInternetNetworkCallback;
 
@@ -392,6 +395,9 @@ public class GpsBeaconManager {
         mActiveCoarseGpsFix = null;
         mPeakVisibleSats = 0;
         mPeakUsedSats = 0;
+        mPeakSignalSats = 0;
+        mPeakEphSats = 0;
+        mPeakMaxCn0 = 0f;
 
         boolean wifiConnected = isWifiConnected();
         boolean staleEphemeris = isEphemerisStale();
@@ -473,7 +479,9 @@ public class GpsBeaconManager {
                     onFixResolved(fallback, "最後已知", reasonTag);
                 } else {
                     Log.w(TAG, "GPS fix timed out with no fallback (coldFailures=" + mConsecutiveColdFailures
-                            + ", sats=" + mPeakUsedSats + "/" + mPeakVisibleSats + ")");
+                            + ", sats=" + mPeakUsedSats + "/" + mPeakVisibleSats
+                            + ", sig=" + mPeakSignalSats + ", maxCn0=" + Math.round(mPeakMaxCn0)
+                            + ", eph=" + mPeakEphSats + ")");
                     cancelActiveFix();
                 }
             }
@@ -536,11 +544,23 @@ public class GpsBeaconManager {
                 public void onSatelliteStatusChanged(GnssStatus status) {
                     int count = status.getSatelliteCount();
                     int used = 0;
+                    int sig = 0;
+                    int eph = 0;
+                    float maxCn0 = 0f;
                     for (int i = 0; i < count; i++) {
                         if (status.usedInFix(i)) used++;
+                        if (status.hasEphemerisData(i)) eph++;
+                        float cn0 = status.getCn0DbHz(i);
+                        if (cn0 > 0f) {
+                            sig++;
+                            if (cn0 > maxCn0) maxCn0 = cn0;
+                        }
                     }
                     if (count > mPeakVisibleSats) mPeakVisibleSats = count;
                     if (used > mPeakUsedSats) mPeakUsedSats = used;
+                    if (sig > mPeakSignalSats) mPeakSignalSats = sig;
+                    if (eph > mPeakEphSats) mPeakEphSats = eph;
+                    if (maxCn0 > mPeakMaxCn0) mPeakMaxCn0 = maxCn0;
                 }
             };
             lm.registerGnssStatusCallback(cb, mMainHandler);
@@ -563,10 +583,14 @@ public class GpsBeaconManager {
         boolean wasColdBackoff = (mConsecutiveColdFailures > 0);
         int usedSats = mPeakUsedSats;
         int visibleSats = mPeakVisibleSats;
+        int sigSats = mPeakSignalSats;
+        int ephSats = mPeakEphSats;
+        int maxCn0 = Math.round(mPeakMaxCn0);
         cancelActiveFix();
         Log.i(TAG, "Location resolved via " + sourceTag
                 + " (acc=" + (loc.hasAccuracy() ? Math.round(loc.getAccuracy()) + "m" : "n/a")
-                + ", sats=" + usedSats + "/" + visibleSats + ")");
+                + ", sats=" + usedSats + "/" + visibleSats
+                + ", sig=" + sigSats + ", maxCn0=" + maxCn0 + ", eph=" + ephSats + ")");
         if ("GPS".equals(sourceTag) || "GPS粗略".equals(sourceTag)) {
             mConsecutiveColdFailures = 0;
             mIndoorWifiFailCount = 0;
