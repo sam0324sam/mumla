@@ -1,0 +1,188 @@
+package se.lublin.mumla.app;
+
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.util.Log;
+
+/**
+ * Decoupled key-gesture state machine for {@link PocketLockActivity}.
+ *
+ * Handles locked-screen hardware key gestures uniformly whether events arrive from
+ * {@link PocketLockActivity#dispatchKeyEvent} (screen awake) or from the low-level
+ * WindowManager logcat monitor in {@link se.lublin.mumla.service.MumlaService} (screen asleep):
+ * - Long-press Volume+ (>= 600ms): announce current time
+ * - Double-click Volume+ (<= 550ms): volume +1
+ * - Double-click Volume- (<= 550ms): volume -1
+ * - Clean rapid 5x DPAD_DOWN (each gap <= 800ms, reset immediately if any other key is pressed): unlock
+ */
+public class PocketLockKeyController {
+    private static final String TAG = "PocketLockKeyController";
+
+    private static final long VOL_UP_LONG_PRESS_MS = 600L;
+    private static final long DOUBLE_CLICK_WINDOW_MS = 550L;
+    private static final long UNLOCK_CLICK_WINDOW_MS = 800L;
+    private static final int UNLOCK_REQUIRED_CLICKS = 5;
+    private static final long KEY_BOUNCE_DEBOUNCE_MS = 120L;
+    private static final long LOCK_RESIDUE_GUARD_MS = 600L;
+
+    public interface Callback {
+        void onAnnounceTime();
+        void onVolumeStep(int delta);
+        void onUnlock();
+    }
+
+    private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private final Callback mCallback;
+    private final long mLockStartElapsedMs;
+
+    private boolean mInitialVolDownReleaseSeen = false;
+
+    private boolean mVolUpPressed = false;
+    private boolean mVolUpLongPressFired = false;
+    private int mVolUpClickCount = 0;
+    private long mLastVolUpClickElapsedMs = 0L;
+
+    private int mVolDownClickCount = 0;
+    private long mLastVolDownClickElapsedMs = 0L;
+
+    private int mUnlockClicks = 0;
+    private long mLastUnlockClickElapsedMs = 0L;
+
+    private final Runnable mVolUpLongPressRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!mVolUpPressed) return;
+            mVolUpLongPressFired = true;
+            mVolUpClickCount = 0;
+            Log.i(TAG, "Volume+ long-press -> announce time");
+            mCallback.onAnnounceTime();
+        }
+    };
+
+    public PocketLockKeyController(Callback callback) {
+        mCallback = callback;
+        mLockStartElapsedMs = SystemClock.elapsedRealtime();
+    }
+
+    public synchronized void onVolumeUpEvent(boolean isDown, int repeatCount) {
+        resetUnlockStreak("Volume+");
+        mVolDownClickCount = 0;
+
+        if (isDown) {
+            if (repeatCount > 0 || mVolUpPressed) {
+                return;
+            }
+            mVolUpPressed = true;
+            mVolUpLongPressFired = false;
+            mHandler.removeCallbacks(mVolUpLongPressRunnable);
+            mHandler.postDelayed(mVolUpLongPressRunnable, VOL_UP_LONG_PRESS_MS);
+            return;
+        }
+
+        // Key release
+        mHandler.removeCallbacks(mVolUpLongPressRunnable);
+        if (!mVolUpPressed) {
+            return;
+        }
+        mVolUpPressed = false;
+        if (mVolUpLongPressFired) {
+            mVolUpLongPressFired = false;
+            return;
+        }
+
+        long now = SystemClock.elapsedRealtime();
+        if (now - mLastVolUpClickElapsedMs < KEY_BOUNCE_DEBOUNCE_MS) {
+            return;
+        }
+        if (mVolUpClickCount == 1 && (now - mLastVolUpClickElapsedMs <= DOUBLE_CLICK_WINDOW_MS)) {
+            mVolUpClickCount = 0;
+            mLastVolUpClickElapsedMs = now;
+            Log.i(TAG, "Volume+ double-click -> volume +1");
+            mCallback.onVolumeStep(+1);
+        } else {
+            mVolUpClickCount = 1;
+            mLastVolUpClickElapsedMs = now;
+        }
+    }
+
+    public synchronized void onVolumeDownPress(boolean isRepeat) {
+        long now = SystemClock.elapsedRealtime();
+        if (!mInitialVolDownReleaseSeen && (now - mLockStartElapsedMs < LOCK_RESIDUE_GUARD_MS || isRepeat)) {
+            return;
+        }
+        mInitialVolDownReleaseSeen = true;
+        if (isRepeat) {
+            return;
+        }
+
+        resetUnlockStreak("Volume-");
+        mVolUpClickCount = 0;
+
+        if (now - mLastVolDownClickElapsedMs < KEY_BOUNCE_DEBOUNCE_MS) {
+            return;
+        }
+        if (mVolDownClickCount == 1 && (now - mLastVolDownClickElapsedMs <= DOUBLE_CLICK_WINDOW_MS)) {
+            mVolDownClickCount = 0;
+            mLastVolDownClickElapsedMs = now;
+            Log.i(TAG, "Volume- double-click -> volume -1");
+            mCallback.onVolumeStep(-1);
+        } else {
+            mVolDownClickCount = 1;
+            mLastVolDownClickElapsedMs = now;
+        }
+    }
+
+    public synchronized void onVolumeDownRelease() {
+        mInitialVolDownReleaseSeen = true;
+    }
+
+    public synchronized void onDpadDownPress(int repeatCount) {
+        if (repeatCount > 0) {
+            return;
+        }
+        mVolUpClickCount = 0;
+        mVolDownClickCount = 0;
+
+        long now = SystemClock.elapsedRealtime();
+        if (now - mLastUnlockClickElapsedMs < KEY_BOUNCE_DEBOUNCE_MS) {
+            return;
+        }
+
+        if (mUnlockClicks > 0 && (now - mLastUnlockClickElapsedMs <= UNLOCK_CLICK_WINDOW_MS)) {
+            mUnlockClicks++;
+        } else {
+            mUnlockClicks = 1;
+        }
+        mLastUnlockClickElapsedMs = now;
+
+        Log.d(TAG, "DPAD_DOWN clean unlock click: " + mUnlockClicks + "/" + UNLOCK_REQUIRED_CLICKS);
+        if (mUnlockClicks >= UNLOCK_REQUIRED_CLICKS) {
+            mUnlockClicks = 0;
+            Log.i(TAG, "Unlocked by 5 clean rapid DPAD_DOWN clicks!");
+            mCallback.onUnlock();
+        }
+    }
+
+    public synchronized void onOtherKeyPress(int keyCode) {
+        resetUnlockStreak("keyCode=" + keyCode);
+        mVolUpClickCount = 0;
+        mVolDownClickCount = 0;
+    }
+
+    public synchronized void destroy() {
+        mHandler.removeCallbacksAndMessages(null);
+        mVolUpPressed = false;
+        mVolUpLongPressFired = false;
+        mVolUpClickCount = 0;
+        mVolDownClickCount = 0;
+        mUnlockClicks = 0;
+    }
+
+    private void resetUnlockStreak(String reason) {
+        if (mUnlockClicks > 0) {
+            Log.d(TAG, "DPAD_DOWN unlock streak reset (" + mUnlockClicks + " -> 0) by " + reason);
+            mUnlockClicks = 0;
+        }
+    }
+}

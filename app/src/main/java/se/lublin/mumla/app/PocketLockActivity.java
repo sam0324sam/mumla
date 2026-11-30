@@ -20,22 +20,21 @@ import se.lublin.mumla.service.MumlaService;
 
 /**
  * 口袋純淨防誤觸鎖定層：
- * - 關閉畫面顯示 (全螢幕純黑沉浸 + 最低背光維持焦點，消除系統休眠喚醒掉鍵與系統音量音洩漏)
- * - 100% 阻擋吞噬正面按鍵 (OK、返回、方向鍵、菜單鍵) 與音量+鍵
- * - 連續點擊音量下鍵 5 次解鎖退出，附帶對講機專屬極速短促反饋音與解鎖確認音
- * - 長按音量上鍵 500ms 觸發語音報時
+ * - 關閉畫面顯示 (全螢幕純黑沉浸，允許系統自然滅屏休眠省電)
+ * - 100% 阻擋吞噬正面按鍵與側鍵洩漏，所有手勢交由 {@link PocketLockKeyController} 處理：
+ *   - 長按音量+ (≥600ms)：語音報時
+ *   - 連點音量+ 2下：音量 +1 並語音報出目前音量數字
+ *   - 連點音量- 2下：音量 -1 並語音報出目前音量數字（0 時走獨立聲道報「零」）
+ *   - 乾淨快速連按方向鍵下鍵 5 下（中途按到其他鍵即歸零）：解鎖退出
  */
 public class PocketLockActivity extends Activity {
     private static final String TAG = "PocketLockActivity";
     private static volatile PocketLockActivity sInstance;
-    private static volatile long sLockStartTime = 0;
     private static volatile long sUnlockFinishTime = 0;
 
-    private int mUnlockClicks = 0;
-    private long mLastClickTime = 0;
     private long mLastCloseDialogsTime = 0;
-    private boolean mInitialKeyReleaseSeen = false;
     private PowerManager.WakeLock mFocusWakeLock;
+    private PocketLockKeyController mKeyController;
 
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private boolean mIsUnlocking = false;
@@ -59,21 +58,6 @@ public class PocketLockActivity extends Activity {
         }
     };
 
-    private final Runnable mVolUpLongPressRunnable = new Runnable() {
-        @Override
-        public void run() {
-            Log.i(TAG, "Volume-Up Long Press detected in PocketLockActivity! Announcing time.");
-            MumlaService service = MumlaService.getInstance();
-            if (service != null) {
-                service.announceCurrentTime();
-            } else {
-                Intent intent = new Intent("se.lublin.mumla.action.ANNOUNCE_TIME");
-                intent.setPackage(getPackageName());
-                sendBroadcast(intent);
-            }
-        }
-    };
-
     public static boolean isLocked() {
         return sInstance != null && !sInstance.isFinishing();
     }
@@ -82,10 +66,34 @@ public class PocketLockActivity extends Activity {
         return isLocked() || (System.currentTimeMillis() - sUnlockFinishTime < 900);
     }
 
-    public static void notifyHardwareVolumeDownClick() {
+    public static void notifyHardwareVolumeUpEvent(boolean isDown) {
         PocketLockActivity instance = sInstance;
-        if (instance != null && !instance.isFinishing()) {
-            instance.onUnlockClick();
+        if (instance != null && !instance.isFinishing() && !instance.mIsUnlocking && instance.mKeyController != null) {
+            instance.mKeyController.onVolumeUpEvent(isDown, 0);
+        }
+    }
+
+    public static void notifyHardwareVolumeDownPress() {
+        PocketLockActivity instance = sInstance;
+        if (instance != null && !instance.isFinishing() && !instance.mIsUnlocking && instance.mKeyController != null) {
+            // 短暫喚醒視窗搶回焦點，吃掉 ROM 放開時注入的合成音量下鍵 (25) 不外洩給系統 AudioService
+            instance.acquireWakeFocus(2500L);
+            instance.mKeyController.onVolumeDownPress(false);
+        }
+    }
+
+    public static void notifyHardwareDpadDownPress() {
+        PocketLockActivity instance = sInstance;
+        if (instance != null && !instance.isFinishing() && !instance.mIsUnlocking && instance.mKeyController != null) {
+            instance.acquireWakeFocus(3500L);
+            instance.mKeyController.onDpadDownPress(0);
+        }
+    }
+
+    public static void notifyHardwareOtherKeyPress(int keyCode) {
+        PocketLockActivity instance = sInstance;
+        if (instance != null && !instance.isFinishing() && !instance.mIsUnlocking && instance.mKeyController != null) {
+            instance.mKeyController.onOtherKeyPress(keyCode);
         }
     }
 
@@ -101,13 +109,38 @@ public class PocketLockActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         sInstance = this;
-        sLockStartTime = System.currentTimeMillis();
-        mInitialKeyReleaseSeen = false;
+
+        mKeyController = new PocketLockKeyController(new PocketLockKeyController.Callback() {
+            @Override
+            public void onAnnounceTime() {
+                MumlaService service = MumlaService.getInstance();
+                if (service != null) {
+                    service.announceCurrentTime();
+                } else {
+                    Intent intent = new Intent("se.lublin.mumla.action.ANNOUNCE_TIME");
+                    intent.setPackage(getPackageName());
+                    sendBroadcast(intent);
+                }
+            }
+
+            @Override
+            public void onVolumeStep(int delta) {
+                MumlaService service = MumlaService.getInstance();
+                if (service != null) {
+                    service.adjustPocketLockedVolume(delta);
+                }
+            }
+
+            @Override
+            public void onUnlock() {
+                unlockAndFinish(MumlaService.getInstance());
+            }
+        });
 
         // 綁定音量控制串流，防止音量鍵彈出系統面板或發出系統音效
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
 
-        // 全螢幕沉浸式純黑，不再常駐 FLAG_KEEP_SCREEN_ON 以允許系統依預設時間真正滅屏休眠省電
+        // 全螢幕沉浸式純黑，不常駐 FLAG_KEEP_SCREEN_ON 以允許系統自然滅屏休眠省電
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         Window win = getWindow();
         win.addFlags(
@@ -141,7 +174,7 @@ public class PocketLockActivity extends Activity {
         acquireWakeFocus(2000L);
         mHandler.postDelayed(mEnsureWakeFocusRunnable, 220);
 
-        Log.i(TAG, "PocketLockActivity active (Display Blackout, Sleep Power-Save Enabled & Front Keys Blocked)");
+        Log.i(TAG, "PocketLockActivity active (Display Blackout, Sleep Power-Save Enabled & Decoupled KeyController)");
     }
 
     @SuppressWarnings("deprecation")
@@ -175,7 +208,6 @@ public class PocketLockActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        // 僅在螢幕亮起狀態下防禦系統對話框搶奪焦點，不再阻擋自然休眠滅屏
         if (!hasFocus && isLocked() && !mIsUnlocking) {
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
             if (pm != null && pm.isInteractive()) {
@@ -194,125 +226,80 @@ public class PocketLockActivity extends Activity {
         }
     }
 
-    private boolean isVolumeDownPhysicalKey(int keyCode) {
-        return keyCode == KeyEvent.KEYCODE_F4;
-    }
-
-    private boolean isVolumeDownSyntheticKey(int keyCode) {
-        return keyCode == KeyEvent.KEYCODE_VOLUME_DOWN;
-    }
-
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         int keyCode = event.getKeyCode();
         int action = event.getAction();
 
-        // 若已進入解鎖過渡期間，100% 徹底吞噬所有按鍵與放開事件，嚴格防止放開時合成的 25 鍵碼或慣性多按的第 6 下洩漏給系統 AudioService
+        // 解鎖過渡期間徹底吞噬所有按鍵與放開事件，防止多按或放開事件洩漏給底層 MumlaActivity
         if (mIsUnlocking) {
             sUnlockFinishTime = System.currentTimeMillis();
-            if (action == KeyEvent.ACTION_UP && (isVolumeDownPhysicalKey(keyCode) || isVolumeDownSyntheticKey(keyCode))) {
-                // 收到最後一次放開事件後，緩衝 380ms 確保伴隨注入的合成 25 鍵碼與餘波完全被吃掉，再關閉視窗
+            if (action == KeyEvent.ACTION_UP && keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
                 mHandler.removeCallbacks(mFinishRunnable);
                 mHandler.postDelayed(mFinishRunnable, 380);
             }
             return true;
         }
 
-        // 1. 解鎖鍵：只響應實體「F4/音量下鍵」(134)
-        if (isVolumeDownPhysicalKey(keyCode)) {
-            long now = System.currentTimeMillis();
-            // 過濾觸發上鎖那一下長按尚未放開的殘留事件
-            if (!mInitialKeyReleaseSeen && (now - sLockStartTime < 600 || event.getRepeatCount() > 0)) {
-                if (action == KeyEvent.ACTION_UP) {
-                    mInitialKeyReleaseSeen = true;
-                }
-                return true;
-            }
-            mInitialKeyReleaseSeen = true;
-
-            if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
-                onUnlockClick();
+        // 1. 實體「F4 / 音量下鍵」(134)：連點 2 下減音量
+        if (keyCode == KeyEvent.KEYCODE_F4) {
+            if (action == KeyEvent.ACTION_DOWN) {
+                mKeyController.onVolumeDownPress(event.getRepeatCount() > 0);
+            } else if (action == KeyEvent.ACTION_UP) {
+                mKeyController.onVolumeDownRelease();
             }
             return true;
         }
 
-        // 吞噬放開時 ROM 注入的合成音量下鍵 (KEYCODE_VOLUME_DOWN 25)，不計數、不改變系統音量、不觸發安卓音量音效
-        if (isVolumeDownSyntheticKey(keyCode)) {
+        // 吞噬放開時 ROM 注入的合成音量下鍵 (KEYCODE_VOLUME_DOWN 25)，不重置任何連點計數、不改系統音量
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             return true;
         }
 
-        // 2. 音量鍵+ (KEYCODE_VOLUME_UP 24)：
-        // 長按 500ms 觸發語音報時，短按吞噬不調整音量
+        // 2. 音量鍵+ (KEYCODE_VOLUME_UP 24)：長按報時、連點 2 下加音量
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
             if (action == KeyEvent.ACTION_DOWN) {
-                if (event.getRepeatCount() == 0) {
-                    mHandler.removeCallbacks(mVolUpLongPressRunnable);
-                    mHandler.postDelayed(mVolUpLongPressRunnable, 500);
-                }
+                mKeyController.onVolumeUpEvent(true, event.getRepeatCount());
             } else if (action == KeyEvent.ACTION_UP) {
-                mHandler.removeCallbacks(mVolUpLongPressRunnable);
+                mKeyController.onVolumeUpEvent(false, event.getRepeatCount());
             }
             return true;
         }
 
-        // 3. 返回鍵 (KEYCODE_BACK 4)：
-        // 防止長按返回鍵彈出系統關機選單，節流發送廣播秒殺對話框
-        if (keyCode == KeyEvent.KEYCODE_BACK) {
-            closeSystemDialogsThrottled();
+        // 3. 方向鍵下鍵 (KEYCODE_DPAD_DOWN 20)：乾淨快速連按 5 下解鎖
+        if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+            if (action == KeyEvent.ACTION_DOWN) {
+                mKeyController.onDpadDownPress(event.getRepeatCount());
+            }
             return true;
         }
 
-        // 4. 正面其餘所有按鍵（方向鍵、OK鍵、菜單鍵等）：
-        // 100% 徹底阻擋吞噬，不發出聲音，不傳給底層 Mumla！
+        // 4. 返回鍵 (KEYCODE_BACK 4)：防系統關機選單並重置解鎖計數
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            closeSystemDialogsThrottled();
+            if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                mKeyController.onOtherKeyPress(keyCode);
+            }
+            return true;
+        }
+
+        // 5. 其餘所有正面按鍵：徹底吞噬，並立即重置方向鍵下鍵的 5 連按計數
+        if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+            mKeyController.onOtherKeyPress(keyCode);
+        }
         return true;
-    }
-
-    public synchronized void onUnlockClick() {
-        if (mIsUnlocking) {
-            return;
-        }
-        long now = System.currentTimeMillis();
-
-        // 忽略剛進入鎖屏 300ms 內的長按殘留
-        if (now - sLockStartTime < 300) {
-            return;
-        }
-
-        // 130ms 極限靈敏防抖 (消除機械開關觸點彈跳與按鍵抖動，支援快速連按)
-        if (now - mLastClickTime < 130) {
-            return;
-        }
-
-        if (now - mLastClickTime < 1200) {
-            mUnlockClicks++;
-        } else {
-            mUnlockClicks = 1; // 間隔超過 1.2 秒重新計數
-        }
-        mLastClickTime = now;
-
-        // 解鎖按鍵連按期間短暫喚醒視窗搶回焦點，確保吃掉 ROM 注入的合成音量下鍵 (25) 不外洩
-        acquireWakeFocus(3500L);
-
-        Log.d(TAG, "Volume-Down Click in lock mode: " + mUnlockClicks + "/5");
-
-        MumlaService service = MumlaService.getInstance();
-        if (mUnlockClicks >= 5) {
-            mUnlockClicks = 0;
-            unlockAndFinish(service);
-        }
     }
 
     private void unlockAndFinish(MumlaService service) {
         if (mIsUnlocking) return;
         mIsUnlocking = true;
         sUnlockFinishTime = System.currentTimeMillis();
-        Log.i(TAG, "Unlocked by 5 Volume-Down clicks! Playing ACK and buffering release event.");
+        Log.i(TAG, "Unlocked by 5 clean DPAD_DOWN clicks! Playing ACK and buffering release event.");
 
         if (service != null) {
             service.playPocketUnlockAckTone();
         }
 
-        // 保底 500ms 關閉（完整播放確認音並吃掉所有可能延遲的放開與合成 25 鍵碼注入事件）
         mHandler.removeCallbacks(mFinishRunnable);
         mHandler.postDelayed(mFinishRunnable, 500);
     }
@@ -325,6 +312,10 @@ public class PocketLockActivity extends Activity {
     @Override
     protected void onDestroy() {
         mHandler.removeCallbacksAndMessages(null);
+        if (mKeyController != null) {
+            mKeyController.destroy();
+            mKeyController = null;
+        }
         releaseWakeFocus();
         if (sInstance == this) {
             sInstance = null;

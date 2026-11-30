@@ -55,6 +55,12 @@ public class VoiceAnnouncementPlayer {
             R.raw.min_48, R.raw.min_49, R.raw.min_50, R.raw.min_51, R.raw.min_52, R.raw.min_53,
             R.raw.min_54, R.raw.min_55, R.raw.min_56, R.raw.min_57, R.raw.min_58, R.raw.min_59
     };
+    private static final int[] VOL_RES_IDS = {
+            R.raw.vol_0,  R.raw.vol_1,  R.raw.vol_2,  R.raw.vol_3,
+            R.raw.vol_4,  R.raw.vol_5,  R.raw.vol_6,  R.raw.vol_7,
+            R.raw.vol_8,  R.raw.vol_9,  R.raw.vol_10, R.raw.vol_11,
+            R.raw.vol_12, R.raw.vol_13, R.raw.vol_14, R.raw.vol_15
+    };
 
     private final Context mAppContext;
     private final PttSoundManager.LocalSoundListener mLocalSoundListener;
@@ -116,7 +122,24 @@ public class VoiceAnnouncementPlayer {
         final int minResId = (minute >= 0 && minute < MIN_RES_IDS.length) ? MIN_RES_IDS[minute] : MIN_RES_IDS[0];
         Log.i(TAG, "Announcing concise time: 24h=" + hour24 + " -> " + hour12 + "點 " + minute + "分");
 
-        enqueuePlayback(new int[]{ hourResId, minResId }, 0.25f);
+        enqueuePlayback(new int[]{ hourResId, minResId }, 0.25f, false);
+    }
+
+    /**
+     * Announces the current volume level (0..15).
+     * For level 1..15, plays on STREAM_MUSIC so the user hears both the number and actual loudness.
+     * For level 0 (muted), plays on STREAM_ALARM at moderate gain so "零" is still clearly audible.
+     */
+    public void announceVolumeLevel(int level, boolean isTalking) {
+        if (isTalking) {
+            Log.d(TAG, "Ignore volume announcement because PTT is active");
+            return;
+        }
+        int clamped = Math.max(0, Math.min(VOL_RES_IDS.length - 1, level));
+        boolean useAlarmStream = (clamped == 0);
+        float gain = useAlarmStream ? 0.25f : 0.30f;
+        Log.i(TAG, "Announcing volume level: " + clamped + (useAlarmStream ? " (alarm stream)" : ""));
+        enqueuePlayback(new int[]{ VOL_RES_IDS[clamped] }, gain, useAlarmStream);
     }
 
     /**
@@ -124,7 +147,7 @@ public class VoiceAnnouncementPlayer {
      */
     public void playBatteryVoice(int resId) {
         if (resId == 0) return;
-        enqueuePlayback(new int[]{ resId }, 0.20f);
+        enqueuePlayback(new int[]{ resId }, 0.20f, false);
     }
 
     /**
@@ -150,7 +173,7 @@ public class VoiceAnnouncementPlayer {
         mExecutor.shutdownNow();
     }
 
-    private void enqueuePlayback(final int[] resIds, final float volume) {
+    private void enqueuePlayback(final int[] resIds, final float volume, final boolean useAlarmStream) {
         final long gen;
         synchronized (this) {
             if (mReleased || mExecutor.isShutdown()) {
@@ -160,7 +183,7 @@ public class VoiceAnnouncementPlayer {
         }
         acquireWakeLock(3500L);
         try {
-            mExecutor.execute(() -> playRawWavResourcesInMemory(resIds, volume, gen));
+            mExecutor.execute(() -> playRawWavResourcesInMemory(resIds, volume, useAlarmStream, gen));
         } catch (Exception e) {
             Log.w(TAG, "Failed to enqueue voice announcement", e);
             releaseWakeLock();
@@ -170,7 +193,7 @@ public class VoiceAnnouncementPlayer {
     /**
      * Extracts raw PCM from 16kHz 16-bit Mono WAV resources and plays directly from RAM via AudioTrack.
      */
-    private void playRawWavResourcesInMemory(int[] resIds, float volume, long gen) {
+    private void playRawWavResourcesInMemory(int[] resIds, float volume, boolean useAlarmStream, long gen) {
         AudioTrack track = null;
         try {
             ByteArrayOutputStream pcmStream = new ByteArrayOutputStream(65536);
@@ -205,7 +228,7 @@ public class VoiceAnnouncementPlayer {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 track = new AudioTrack(
                         new AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setUsage(useAlarmStream ? AudioAttributes.USAGE_ALARM : AudioAttributes.USAGE_MEDIA)
                                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                                 .build(),
                         new AudioFormat.Builder()
@@ -220,7 +243,7 @@ public class VoiceAnnouncementPlayer {
                 track.setVolume(volume);
             } else {
                 track = new AudioTrack(
-                        AudioManager.STREAM_MUSIC,
+                        useAlarmStream ? AudioManager.STREAM_ALARM : AudioManager.STREAM_MUSIC,
                         VOICE_SAMPLE_RATE,
                         AudioFormat.CHANNEL_OUT_MONO,
                         AudioFormat.ENCODING_PCM_16BIT,

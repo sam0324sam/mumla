@@ -164,8 +164,10 @@ public class MumlaService extends HumlaService implements
     private final Runnable mLogcatTalkDownRunnable = this::onTalkKeyDown;
     private final Runnable mLogcatTalkUpRunnable = this::onTalkKeyUp;
     private final Runnable mLogcatPocketLockRunnable = this::triggerPocketLock;
-    private final Runnable mLogcatVolDownClickRunnable = PocketLockActivity::notifyHardwareVolumeDownClick;
-    private final Runnable mLogcatAnnounceTimeRunnable = this::announceCurrentTime;
+    private final Runnable mLogcatVolDownPressRunnable = PocketLockActivity::notifyHardwareVolumeDownPress;
+    private final Runnable mLogcatVolUpDownRunnable = () -> PocketLockActivity.notifyHardwareVolumeUpEvent(true);
+    private final Runnable mLogcatVolUpUpRunnable = () -> PocketLockActivity.notifyHardwareVolumeUpEvent(false);
+    private final Runnable mLogcatDpadDownPressRunnable = PocketLockActivity::notifyHardwareDpadDownPress;
 
     private HumlaObserver mObserver = new HumlaObserver() {
         @Override
@@ -955,6 +957,44 @@ public class MumlaService extends HumlaService implements
         startActivity(lockIntent);
     }
 
+    public void adjustPocketLockedVolume(int delta) {
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            int maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            int curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+            int newVol = Math.max(0, Math.min(maxVol, curVol + delta));
+            if (newVol != curVol) {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, newVol, 0);
+            }
+            int spokenLevel = (maxVol > 15 && maxVol > 0)
+                    ? Math.round(newVol * 15.0f / maxVol)
+                    : newVol;
+            Log.i(TAG, "Pocket-locked volume adjusted: " + curVol + " -> " + newVol + "/" + maxVol + " (spoken=" + spokenLevel + ")");
+            if (mVoiceAnnouncementPlayer != null) {
+                mVoiceAnnouncementPlayer.announceVolumeLevel(spokenLevel, isTalking());
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to adjust pocket-locked volume: " + e.getMessage());
+        }
+    }
+
+    private static int parseInterceptKeyCode(String line) {
+        int idx = line.indexOf("keycode=");
+        if (idx < 0) return -1;
+        int start = idx + 8;
+        int end = start;
+        while (end < line.length() && Character.isDigit(line.charAt(end))) {
+            end++;
+        }
+        if (end == start) return -1;
+        try {
+            return Integer.parseInt(line.substring(start, end));
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
     private void startLogcatMonitor() {
         mLogcatRunning = true;
         mLogcatThread = new Thread(new Runnable() {
@@ -967,6 +1007,10 @@ public class MumlaService extends HumlaService implements
                             "logcat", "-b", "system", "-b", "main", "-T", "1", "-v", "raw", "-s", "WindowManager:D"
                         });
                         mLogcatProcess = proc;
+                        boolean sleepVolUpDown = false;
+                        long sleepVolUpDownMs = 0L;
+                        boolean sleepDpadDownActive = false;
+                        long sleepDpadDownMs = 0L;
                         try (BufferedReader reader = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
                             String line;
                             while (mLogcatRunning && (line = reader.readLine()) != null) {
@@ -977,10 +1021,36 @@ public class MumlaService extends HumlaService implements
                                 } else if (line.contains("MSG_KEY_F4_LONG_PRESS_TIMEOUT")) {
                                     mUiHandler.post(mLogcatPocketLockRunnable);
                                 } else if (PocketLockActivity.isLocked() && line.contains("unipro.hotkey.p3.down")) {
-                                    mUiHandler.post(mLogcatVolDownClickRunnable);
-                                } else if (PocketLockActivity.isLocked() && line.contains("keycode=24 ") && line.contains("interactive=false")) {
-                                    Log.i(TAG, "Volume+ detected while screen asleep -> Wake and announce time directly");
-                                    mUiHandler.post(mLogcatAnnounceTimeRunnable);
+                                    mUiHandler.post(mLogcatVolDownPressRunnable);
+                                } else if (line.contains("interactive=true")) {
+                                    sleepVolUpDown = false;
+                                    sleepDpadDownActive = false;
+                                } else if (PocketLockActivity.isLocked()
+                                        && line.contains("interceptKeyTq keycode=")
+                                        && line.contains("interactive=false")) {
+                                    int kc = parseInterceptKeyCode(line);
+                                    long now = SystemClock.elapsedRealtime();
+                                    if (kc == 24) {
+                                        if (!sleepVolUpDown || (now - sleepVolUpDownMs > 3000L)) {
+                                            sleepVolUpDown = true;
+                                            sleepVolUpDownMs = now;
+                                            mUiHandler.post(mLogcatVolUpDownRunnable);
+                                        } else {
+                                            sleepVolUpDown = false;
+                                            mUiHandler.post(mLogcatVolUpUpRunnable);
+                                        }
+                                    } else if (kc == 20) {
+                                        if (!sleepDpadDownActive || (now - sleepDpadDownMs > 1500L)) {
+                                            sleepDpadDownActive = true;
+                                            sleepDpadDownMs = now;
+                                            mUiHandler.post(mLogcatDpadDownPressRunnable);
+                                        } else {
+                                            sleepDpadDownActive = false;
+                                        }
+                                    } else if (kc > 0 && kc != 134 && kc != 25 && kc != 26) {
+                                        final int otherKey = kc;
+                                        mUiHandler.post(() -> PocketLockActivity.notifyHardwareOtherKeyPress(otherKey));
+                                    }
                                 }
                             }
                         }

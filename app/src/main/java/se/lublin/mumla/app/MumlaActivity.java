@@ -528,7 +528,8 @@ public class MumlaActivity extends AppCompatActivity implements ListView.OnItemC
             int code = event.getKeyCode();
             if (code == KeyEvent.KEYCODE_F4 || code == 134 ||
                 code == KeyEvent.KEYCODE_VOLUME_DOWN || code == 25 ||
-                code == KeyEvent.KEYCODE_VOLUME_UP || code == 24) {
+                code == KeyEvent.KEYCODE_VOLUME_UP || code == 24 ||
+                code == KeyEvent.KEYCODE_DPAD_DOWN || code == 20) {
                 return true;
             }
         }
