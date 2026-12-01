@@ -67,6 +67,7 @@ public class GpsBeaconManager {
     public static final long EPHEMERIS_STALE_MS = 2 * 3600 * 1000L;
     public static final long INITIAL_DELAY_MS = 15 * 1000L;
     public static final long WIFI_LOST_RETRY_DELAY_MS = 10 * 1000L;
+    public static final long PTT_WAKE_COOLDOWN_MS = 2 * 60 * 1000L;
     public static final long GPS_FIX_TIMEOUT_MS = 45 * 1000L;
     public static final long GPS_COLD_FIX_TIMEOUT_MS = 90 * 1000L;
     public static final long GPS_OUTDOOR_EXTEND_MS = 90 * 1000L;
@@ -96,6 +97,7 @@ public class GpsBeaconManager {
     private long mLastGpsFixElapsedMs = 0L;
     private int mConsecutiveColdFailures = 0;
     private long mLastXtraInjectionMs = 0L;
+    private long mLastPttWakeElapsedMs = 0L;
     private boolean mOutdoorStationary = false;
     private boolean mWifiStationary = false;
     private volatile boolean mHadWifi = false;
@@ -300,6 +302,32 @@ public class GpsBeaconManager {
         if (!mStarted) return;
         Log.i(TAG, "Immediate GPS beacon requested: " + reasonTag);
         mMainHandler.post(() -> performLocationSample(true, reasonTag));
+    }
+
+    /**
+     * If GPS is currently in indoor/cold-failure backoff on 4G, a PTT transmission
+     * signals the user is actively operating the walkie-talkie: reset backoff and
+     * immediately attempt a GPS fix (throttled by a 2-minute cooldown).
+     */
+    public void onPttActivity() {
+        if (!mStarted) return;
+        mMainHandler.post(() -> {
+            if (!mStarted || mFixInProgress || mConsecutiveColdFailures <= 0) return;
+            if (isWifiConnected()) return;
+            long now = SystemClock.elapsedRealtime();
+            if (mLastPttWakeElapsedMs > 0L && (now - mLastPttWakeElapsedMs) < PTT_WAKE_COOLDOWN_MS) {
+                return;
+            }
+            mLastPttWakeElapsedMs = now;
+            Log.i(TAG, "PTT activity during GPS backoff (coldFailures=" + mConsecutiveColdFailures
+                    + "); resetting backoff and starting GPS fix immediately.");
+            mConsecutiveColdFailures = 0;
+            if (isEphemerisStale()) {
+                mLastXtraInjectionMs = 0L;
+            }
+            mMainHandler.removeCallbacks(mPeriodicBeaconRunnable);
+            mMainHandler.post(mPeriodicBeaconRunnable);
+        });
     }
 
     public String getConnectedUserName() {

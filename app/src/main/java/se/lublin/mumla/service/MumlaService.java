@@ -866,6 +866,7 @@ public class MumlaService extends HumlaService implements
             if (mBatteryMonitor != null) {
                 mBatteryMonitor.onTalkEnded();
             }
+            GpsBeaconManager.getInstance(this).onPttActivity();
         }
     }
 
