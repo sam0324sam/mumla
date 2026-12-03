@@ -105,7 +105,7 @@ public class VoiceAnnouncementPlayer {
         final int minResId = (minute >= 0 && minute < MIN_RES_IDS.length) ? MIN_RES_IDS[minute] : MIN_RES_IDS[0];
         Log.i(TAG, "Announcing concise time: 24h=" + hour24 + " -> " + hour12 + "點 " + minute + "分");
 
-        enqueuePlayback(new int[]{ hourResId, minResId }, 0.25f, false);
+        enqueuePlayback(new int[]{ hourResId, minResId }, 0.50f, false);
     }
 
     public void announceVolumeLevel(int level, boolean isTalking) {

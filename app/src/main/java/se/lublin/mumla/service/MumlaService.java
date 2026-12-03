@@ -152,6 +152,13 @@ public class MumlaService extends HumlaService implements
 
     // Time-Out Timer (TOT 60s)
     private static final long TOT_TIMEOUT_MS = 60000;
+    // Keep mic TX open briefly after PTT release so the 40ms roger beep is transmitted to receivers
+    private static final long PTT_RELEASE_TONE_TX_TAIL_MS = 180L;
+    private boolean mPendingReleaseStop = false;
+    private final Runnable mDelayedReleaseStopRunnable = () -> {
+        mPendingReleaseStop = false;
+        stopTalkingAndCleanup();
+    };
     private final Runnable mTotRunnable = new Runnable() {
         @Override
         public void run() {
@@ -995,6 +1002,12 @@ public class MumlaService extends HumlaService implements
         }
 
         // 3. Grant talk permit
+        if (mPendingReleaseStop) {
+            if (mUiHandler != null) {
+                mUiHandler.removeCallbacks(mDelayedReleaseStopRunnable);
+            }
+            mPendingReleaseStop = false;
+        }
         if (!isTalking()) {
             if (mVoiceAnnouncementPlayer != null) {
                 mVoiceAnnouncementPlayer.stop();
@@ -1016,6 +1029,13 @@ public class MumlaService extends HumlaService implements
             mUiHandler.removeCallbacks(mTotRunnable);
             mUiHandler.postDelayed(mTotRunnable, TOT_TIMEOUT_MS);
             Log.i(TAG, "PTT granted: Transmitting and played DMR permit tone (TOT 60s started)");
+        } else {
+            // Re-pressed during release tail: keep transmitting seamlessly
+            if (mPttSoundManager != null) {
+                mPttSoundManager.playPermitTone();
+            }
+            mUiHandler.removeCallbacks(mTotRunnable);
+            mUiHandler.postDelayed(mTotRunnable, TOT_TIMEOUT_MS);
         }
     }
 
@@ -1023,12 +1043,27 @@ public class MumlaService extends HumlaService implements
     public void onTalkKeyUp() {
         Log.d(TAG, "onTalkKeyUp triggered");
         boolean wasTalking = isTalking();
-        stopTalkingAndCleanup();
-        if (wasTalking) {
+        if (wasTalking && !mPendingReleaseStop) {
+            if (mUiHandler != null) {
+                mUiHandler.removeCallbacks(mTotRunnable);
+            }
+            if (mPttDebouncer != null) {
+                mPttDebouncer.clearPressedState();
+            }
             if (mPttSoundManager != null) {
                 mPttSoundManager.playReleaseTone();
             }
-            Log.i(TAG, "PTT released: Stopped transmitting and played release tone");
+            mPendingReleaseStop = true;
+            if (mUiHandler != null) {
+                mUiHandler.removeCallbacks(mDelayedReleaseStopRunnable);
+                mUiHandler.postDelayed(mDelayedReleaseStopRunnable, PTT_RELEASE_TONE_TX_TAIL_MS);
+            } else {
+                mPendingReleaseStop = false;
+                stopTalkingAndCleanup();
+            }
+            Log.i(TAG, "PTT released: Playing roger tone over TX tail (" + PTT_RELEASE_TONE_TX_TAIL_MS + "ms) before closing mic");
+        } else if (!mPendingReleaseStop) {
+            stopTalkingAndCleanup();
         }
     }
 
@@ -1036,8 +1071,10 @@ public class MumlaService extends HumlaService implements
      * Unified cleanup whenever PTT transmission ends (normal release, TOT timeout, floor yield, or disconnect).
      */
     private void stopTalkingAndCleanup() {
+        mPendingReleaseStop = false;
         if (mUiHandler != null) {
             mUiHandler.removeCallbacks(mTotRunnable);
+            mUiHandler.removeCallbacks(mDelayedReleaseStopRunnable);
         }
         if (mPttDebouncer != null) {
             mPttDebouncer.clearPressedState();
