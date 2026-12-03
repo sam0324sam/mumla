@@ -30,47 +30,63 @@ import java.security.NoSuchAlgorithmException;
 import java.security.cert.CertificateException;
 
 /**
- * Created by andrew on 05/04/14.
+ * Trust store persistence with guaranteed stream closure and atomic temp-file swap.
  */
 public class MumlaTrustStore {
 
     private static final String STORE_FILE = "mumla-store.bks";
+    private static final String STORE_TMP_FILE = "mumla-store.bks.tmp";
     private static final String STORE_PASS = "";
     private static final String STORE_FORMAT = "BKS";
 
-    /**
-     * Loads the app's trust store of certificates.
-     * @return A loaded KeyStore with the user's trusted certificates.
-     */
-    public static KeyStore getTrustStore(Context context) throws CertificateException, NoSuchAlgorithmException, IOException, KeyStoreException {
+    public static KeyStore getTrustStore(Context context)
+            throws CertificateException, NoSuchAlgorithmException, IOException, KeyStoreException {
         KeyStore store = KeyStore.getInstance(STORE_FORMAT);
-        try {
-            FileInputStream fis = context.openFileInput(STORE_FILE);
+        try (FileInputStream fis = context.openFileInput(STORE_FILE)) {
             store.load(fis, STORE_PASS.toCharArray());
-            fis.close();
         } catch (FileNotFoundException e) {
             store.load(null, null);
         }
         return store;
     }
 
-    public static void saveTrustStore(Context context, KeyStore store) throws IOException, CertificateException, NoSuchAlgorithmException, KeyStoreException {
-        FileOutputStream fos = context.openFileOutput(STORE_FILE, Context.MODE_PRIVATE);
-        store.store(fos, STORE_PASS.toCharArray());
-        fos.close();
+    public static void saveTrustStore(Context context, KeyStore store)
+            throws IOException, CertificateException, NoSuchAlgorithmException, KeyStoreException {
+        File dir = context.getFilesDir();
+        File tmpFile = new File(dir, STORE_TMP_FILE);
+        File targetFile = new File(dir, STORE_FILE);
+        boolean committed = false;
+        try {
+            try (FileOutputStream fos = new FileOutputStream(tmpFile, false)) {
+                store.store(fos, STORE_PASS.toCharArray());
+                fos.flush();
+                fos.getFD().sync();
+            }
+            if (!tmpFile.renameTo(targetFile)) {
+                if (targetFile.exists() && !targetFile.delete()) {
+                    throw new IOException("Failed to replace existing trust store file");
+                }
+                if (!tmpFile.renameTo(targetFile)) {
+                    throw new IOException("Failed to atomically rename trust store temp file");
+                }
+            }
+            committed = true;
+        } finally {
+            if (!committed && tmpFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tmpFile.delete();
+            }
+        }
     }
 
     public static void clearTrustStore(Context context) {
         context.deleteFile(STORE_FILE);
+        context.deleteFile(STORE_TMP_FILE);
     }
 
-    /**
-     * Gets the app's trust store path.
-     * @return null if the store has not yet been initialized, or the absolute path if it has.
-     */
     public static String getTrustStorePath(Context context) {
         File trustPath = new File(context.getFilesDir(), STORE_FILE);
-        if(trustPath.exists()) return trustPath.getAbsolutePath();
+        if (trustPath.exists()) return trustPath.getAbsolutePath();
         return null;
     }
 

@@ -6,29 +6,22 @@ import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.os.Build;
 import android.os.Handler;
-import android.os.Looper;
 import android.util.Log;
+
+import androidx.annotation.Nullable;
 
 /**
  * High-performance, zero-latency PCM sound synthesizer for PTT operations.
- * Keeps only the 3 hot-path PTT tracks (Permit/Busy/Release) resident in AudioFlinger
- * and synthesizes infrequent auxiliary tones (Lock/Unlock/TOT) on demand via a single shared track.
- *
- * Lifecycle guarantee:
- * Every MODE_STATIC AudioTrack is automatically transitioned back to PLAYSTATE_STOPPED (or released
- * for auxiliary tones) once its PCM duration completes. This prevents Qualcomm AudioPolicyManagerCustom
- * stream invalidations (triggered on PTT startInput/stopInput) from causing Android's native
- * AudioTrackThread::processAudioBuffer() to auto-recreate and replay stale static buffers from frame 0.
+ * Synthesizes PCM buffers and initializes hot-path AudioTracks asynchronously off the main thread,
+ * verifies {@link AudioTrack#STATE_INITIALIZED} before writing/playing, and transitions all
+ * MODE_STATIC tracks back to STOPPED after completion to prevent Qualcomm HAL stream-invalidation replays.
  */
 public class PttSoundManager {
     private static final String TAG = "PttSoundManager";
     // Match msm8909/msm8916 native 48kHz hardware backend to avoid 16kHz HAL direct-output fallback (-61)
     private static final int SAMPLE_RATE = 48000;
 
-    // Extra drain margin before transitioning a finished MODE_STATIC track to STOPPED/released
-    // (covers msm8909 deep-buffer-playback latency without clipping the tail).
     private static final long TRACK_STOP_MARGIN_MS = 220L;
-    // Extra guard margin reported to local-sound ALSA floor-control suppression.
     private static final long LOCAL_SOUND_GUARD_MARGIN_MS = 100L;
 
     public interface LocalSoundListener {
@@ -39,7 +32,7 @@ public class PttSoundManager {
         PERMIT, BUSY, RELEASE
     }
 
-    private final Handler mCleanupHandler = new Handler(Looper.getMainLooper());
+    private final Handler mCleanupHandler;
     private final LocalSoundListener mLocalSoundListener;
 
     // Hot-path resident tracks (zero-latency) and backing PCM buffers for auto-recovery after HAL invalidation
@@ -63,7 +56,6 @@ public class PttSoundManager {
     private long mAuxGen = 0;
     private boolean mReleased = false;
 
-    // Unified reference amplitude: 1/3 of previous 8000 permit tone (~8.2% of full-scale 32767)
     private static final int PERMIT_TONE_AMPLITUDE = 2700;
     private static final int BUSY_TONE_AMPLITUDE = 2700;
     private static final int RELEASE_TONE_AMPLITUDE = 2700;
@@ -77,62 +69,90 @@ public class PttSoundManager {
 
     public PttSoundManager(LocalSoundListener listener) {
         mLocalSoundListener = listener;
-        initTracks();
+        mCleanupHandler = AppExecutors.mainHandler();
+        AppExecutors.io().execute(this::initTracksAsync);
     }
 
-    private void initTracks() {
+    private void initTracksAsync() {
         try {
-            // 1. Permit Tone (Motorola / DMR style: 900Hz 50ms + 1200Hz 50ms)
-            mPermitSamples = generateDualTone(900, 50, 1200, 50, PERMIT_TONE_AMPLITUDE);
-            mPermitTrack = createTrack(mPermitSamples);
+            // Synthesize PCM buffers completely off the main thread and without holding the monitor
+            short[] permitSamples = generateDualTone(900, 50, 1200, 50, PERMIT_TONE_AMPLITUDE);
+            short[] busySamples = generateChirp(320, 90, 30, 260, 120, BUSY_TONE_AMPLITUDE);
+            short[] releaseSamples = generateTone(650, 40, RELEASE_TONE_AMPLITUDE);
+            short[] lockSamples = generateChirp(1200, 70, 25, 800, 100, LOCK_TONE_AMPLITUDE);
+            short[] unlockAckSamples = generateChirp(800, 60, 25, 1200, 90, UNLOCK_ACK_AMPLITUDE);
+            short[] totWarningSamples = generateTripleBeep(1000, 80, 40, TOT_WARNING_AMPLITUDE);
 
-            // 2. Busy Tone (Commercial LMR/DMR reject bonk: 320Hz 90ms + 30ms silence + 260Hz 120ms)
-            mBusySamples = generateChirp(320, 90, 30, 260, 120, BUSY_TONE_AMPLITUDE);
-            mBusyTrack = createTrack(mBusySamples);
+            synchronized (this) {
+                if (mReleased) {
+                    return;
+                }
+                if (mPermitSamples == null) mPermitSamples = permitSamples;
+                if (mBusySamples == null) mBusySamples = busySamples;
+                if (mReleaseSamples == null) mReleaseSamples = releaseSamples;
+                if (mLockSamples == null) mLockSamples = lockSamples;
+                if (mUnlockAckSamples == null) mUnlockAckSamples = unlockAckSamples;
+                if (mTotWarningSamples == null) mTotWarningSamples = totWarningSamples;
 
-            // 3. Release Tone (PTT release roger: 650Hz 40ms)
-            mReleaseSamples = generateTone(650, 40, RELEASE_TONE_AMPLITUDE);
-            mReleaseTrack = createTrack(mReleaseSamples);
-
-            // 4-6. Auxiliary low-frequency tones kept in compact short[] buffers
-            mLockSamples = generateChirp(1200, 70, 25, 800, 100, LOCK_TONE_AMPLITUDE);
-            mUnlockAckSamples = generateChirp(800, 60, 25, 1200, 90, UNLOCK_ACK_AMPLITUDE);
-            mTotWarningSamples = generateTripleBeep(1000, 80, 40, TOT_WARNING_AMPLITUDE);
+                if (mPermitTrack == null) mPermitTrack = createTrack(mPermitSamples);
+                if (mBusyTrack == null) mBusyTrack = createTrack(mBusySamples);
+                if (mReleaseTrack == null) mReleaseTrack = createTrack(mReleaseSamples);
+            }
         } catch (Exception e) {
-            Log.e(TAG, "Failed to initialize PttSoundManager AudioTracks", e);
+            Log.e(TAG, "Failed to initialize PttSoundManager AudioTracks asynchronously", e);
         }
     }
 
+    @Nullable
     private AudioTrack createTrack(short[] samples) {
-        int bufferSize = samples.length * 2;
-        AudioTrack track;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            track = new AudioTrack(
-                    new AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            .build(),
-                    new AudioFormat.Builder()
-                            .setSampleRate(SAMPLE_RATE)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .build(),
-                    bufferSize,
-                    AudioTrack.MODE_STATIC,
-                    AudioManager.AUDIO_SESSION_ID_GENERATE
-            );
-        } else {
-            track = new AudioTrack(
-                    AudioManager.STREAM_MUSIC,
-                    SAMPLE_RATE,
-                    AudioFormat.CHANNEL_OUT_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    bufferSize,
-                    AudioTrack.MODE_STATIC
-            );
+        if (samples == null || samples.length == 0) {
+            return null;
         }
-        track.write(samples, 0, samples.length);
-        return track;
+        int bufferSize = samples.length * 2;
+        AudioTrack track = null;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                track = new AudioTrack(
+                        new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                .build(),
+                        new AudioFormat.Builder()
+                                .setSampleRate(SAMPLE_RATE)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .build(),
+                        bufferSize,
+                        AudioTrack.MODE_STATIC,
+                        AudioManager.AUDIO_SESSION_ID_GENERATE
+                );
+            } else {
+                track = new AudioTrack(
+                        AudioManager.STREAM_MUSIC,
+                        SAMPLE_RATE,
+                        AudioFormat.CHANNEL_OUT_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        bufferSize,
+                        AudioTrack.MODE_STATIC
+                );
+            }
+            if (track.getState() != AudioTrack.STATE_INITIALIZED) {
+                Log.w(TAG, "AudioTrack failed to reach STATE_INITIALIZED (state=" + track.getState() + ")");
+                releaseTrack(track);
+                return null;
+            }
+            int written = track.write(samples, 0, samples.length);
+            if (written < 0) {
+                Log.w(TAG, "AudioTrack static write failed: " + written);
+                releaseTrack(track);
+                return null;
+            }
+            return track;
+        } catch (Exception e) {
+            Log.w(TAG, "Exception creating AudioTrack", e);
+            releaseTrack(track);
+            return null;
+        }
     }
 
     private static long durationMs(short[] samples) {
@@ -140,7 +160,7 @@ public class PttSoundManager {
         return (samples.length * 1000L) / SAMPLE_RATE;
     }
 
-    private short[] generateDualTone(int freq1, int ms1, int freq2, int ms2, int amplitude) {
+    private static short[] generateDualTone(int freq1, int ms1, int freq2, int ms2, int amplitude) {
         int count1 = (SAMPLE_RATE * ms1) / 1000;
         int count2 = (SAMPLE_RATE * ms2) / 1000;
         short[] buffer = new short[count1 + count2];
@@ -155,7 +175,7 @@ public class PttSoundManager {
         return buffer;
     }
 
-    private short[] generateTone(int freq, int ms, int amplitude) {
+    private static short[] generateTone(int freq, int ms, int amplitude) {
         int count = (SAMPLE_RATE * ms) / 1000;
         short[] buffer = new short[count];
         for (int i = 0; i < count; i++) {
@@ -165,7 +185,7 @@ public class PttSoundManager {
         return buffer;
     }
 
-    private short[] generateChirp(int freq1, int ms1, int gapMs, int freq2, int ms2, int amplitude) {
+    private static short[] generateChirp(int freq1, int ms1, int gapMs, int freq2, int ms2, int amplitude) {
         int count1 = (SAMPLE_RATE * ms1) / 1000;
         int gapCount = (SAMPLE_RATE * gapMs) / 1000;
         int count2 = (SAMPLE_RATE * ms2) / 1000;
@@ -181,7 +201,7 @@ public class PttSoundManager {
         return buffer;
     }
 
-    private short[] generateTripleBeep(int freq, int beepMs, int gapMs, int amplitude) {
+    private static short[] generateTripleBeep(int freq, int beepMs, int gapMs, int amplitude) {
         int beepCount = (SAMPLE_RATE * beepMs) / 1000;
         int gapCount = (SAMPLE_RATE * gapMs) / 1000;
         short[] buffer = new short[beepCount * 3 + gapCount * 2];
@@ -197,6 +217,9 @@ public class PttSoundManager {
 
     public synchronized void playPermitTone() {
         if (mReleased) return;
+        if (mPermitSamples == null) {
+            mPermitSamples = generateDualTone(900, 50, 1200, 50, PERMIT_TONE_AMPLITUDE);
+        }
         long gen = ++mPermitGen;
         notifyLocalSound(durationMs(mPermitSamples) + LOCAL_SOUND_GUARD_MARGIN_MS);
         mPermitTrack = playTrackWithRecovery(mPermitTrack, mPermitSamples);
@@ -205,6 +228,9 @@ public class PttSoundManager {
 
     public synchronized void playBusyTone() {
         if (mReleased) return;
+        if (mBusySamples == null) {
+            mBusySamples = generateChirp(320, 90, 30, 260, 120, BUSY_TONE_AMPLITUDE);
+        }
         long gen = ++mBusyGen;
         notifyLocalSound(durationMs(mBusySamples) + LOCAL_SOUND_GUARD_MARGIN_MS);
         mBusyTrack = playTrackWithRecovery(mBusyTrack, mBusySamples);
@@ -213,6 +239,9 @@ public class PttSoundManager {
 
     public synchronized void playReleaseTone() {
         if (mReleased) return;
+        if (mReleaseSamples == null) {
+            mReleaseSamples = generateTone(650, 40, RELEASE_TONE_AMPLITUDE);
+        }
         long gen = ++mReleaseGen;
         notifyLocalSound(durationMs(mReleaseSamples) + LOCAL_SOUND_GUARD_MARGIN_MS);
         mReleaseTrack = playTrackWithRecovery(mReleaseTrack, mReleaseSamples);
@@ -220,22 +249,29 @@ public class PttSoundManager {
     }
 
     public synchronized void playLockTone() {
+        if (mReleased) return;
+        if (mLockSamples == null) {
+            mLockSamples = generateChirp(1200, 70, 25, 800, 100, LOCK_TONE_AMPLITUDE);
+        }
         playAuxSamples(mLockSamples);
     }
 
     public synchronized void playUnlockAckTone() {
+        if (mReleased) return;
+        if (mUnlockAckSamples == null) {
+            mUnlockAckSamples = generateChirp(800, 60, 25, 1200, 90, UNLOCK_ACK_AMPLITUDE);
+        }
         playAuxSamples(mUnlockAckSamples);
     }
 
     public synchronized void playTotWarningTone() {
+        if (mReleased) return;
+        if (mTotWarningSamples == null) {
+            mTotWarningSamples = generateTripleBeep(1000, 80, 40, TOT_WARNING_AMPLITUDE);
+        }
         playAuxSamples(mTotWarningSamples);
     }
 
-    /**
-     * Transitions all resident tracks to PLAYSTATE_STOPPED and releases any auxiliary track.
-     * Call right before starting hardware mic capture (PTT down) so HAL stream invalidation
-     * cannot auto-replay any previously played MODE_STATIC tone.
-     */
     public synchronized void stopAllActiveTones() {
         mPermitGen++;
         mBusyGen++;
@@ -255,12 +291,16 @@ public class PttSoundManager {
         notifyLocalSound(durMs + LOCAL_SOUND_GUARD_MARGIN_MS + 100L);
         try {
             releaseTrack(mAuxTrack);
-            mAuxTrack = null;
             mAuxTrack = createTrack(samples);
+            if (mAuxTrack == null) {
+                return;
+            }
             mAuxTrack.play();
             mCleanupHandler.postDelayed(() -> releaseAuxTrackIfCurrent(gen), durMs + TRACK_STOP_MARGIN_MS);
         } catch (Exception e) {
             Log.e(TAG, "Error playing auxiliary audio track", e);
+            releaseTrack(mAuxTrack);
+            mAuxTrack = null;
         }
     }
 
@@ -295,6 +335,7 @@ public class PttSoundManager {
         }
     }
 
+    @Nullable
     private AudioTrack playTrackWithRecovery(AudioTrack track, short[] samples) {
         if (samples == null) return track;
         try {
@@ -309,6 +350,9 @@ public class PttSoundManager {
                     track = createTrack(samples);
                 }
             }
+            if (track == null) {
+                return null;
+            }
             track.play();
             return track;
         } catch (Exception e) {
@@ -316,7 +360,9 @@ public class PttSoundManager {
             releaseTrack(track);
             try {
                 AudioTrack recreated = createTrack(samples);
-                recreated.play();
+                if (recreated != null) {
+                    recreated.play();
+                }
                 return recreated;
             } catch (Exception retryEx) {
                 Log.e(TAG, "Failed to recreate and play audio track", retryEx);
@@ -355,7 +401,9 @@ public class PttSoundManager {
     private static void releaseTrack(AudioTrack track) {
         if (track != null) {
             try {
-                track.stop();
+                if (track.getState() == AudioTrack.STATE_INITIALIZED) {
+                    track.stop();
+                }
             } catch (Exception ignored) {}
             try {
                 track.release();

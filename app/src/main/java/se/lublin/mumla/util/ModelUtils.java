@@ -17,30 +17,35 @@
 
 package se.lublin.mumla.util;
 
-import java.util.LinkedList;
+import java.util.ArrayList;
 import java.util.List;
 
 import se.lublin.humla.model.IChannel;
 
 /**
  * Tools for dealing with the recursive user-channel hierarchy.
- * Created by andrew on 18/10/14.
  */
 public class ModelUtils {
     /**
-     * Flattens the channel hierarchy, returning an array of channels in hierarchical order.
+     * Flattens the channel hierarchy, returning a list of channels in hierarchical order.
      * @param channel The root channel to flatten from.
      * @return A list of channels.
      */
     public static List<IChannel> getChannelList(IChannel channel) {
-        LinkedList<IChannel> channels = new LinkedList<IChannel>();
-        getChannelList(channel, channels);
+        List<IChannel> channels = new ArrayList<>();
+        if (channel != null) {
+            getChannelList(channel, channels);
+        }
         return channels;
     }
 
     private static void getChannelList(IChannel channel, List<IChannel> channels) {
         channels.add(channel);
-        for (IChannel subc : channel.getSubchannels()) {
+        List<? extends IChannel> subchannels = channel.getSubchannels();
+        if (subchannels == null) {
+            return;
+        }
+        for (IChannel subc : subchannels) {
             if (subc != null) {
                 getChannelList(subc, channels);
             }

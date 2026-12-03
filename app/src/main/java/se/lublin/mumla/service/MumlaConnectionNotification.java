@@ -19,9 +19,6 @@ package se.lublin.mumla.service;
 
 import static android.app.PendingIntent.FLAG_CANCEL_CURRENT;
 import static android.app.PendingIntent.FLAG_IMMUTABLE;
-import static android.content.Context.RECEIVER_NOT_EXPORTED;
-import static android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
-import static android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
 
 import android.Manifest;
 import android.app.Notification;
@@ -34,6 +31,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.util.Log;
 
@@ -43,44 +41,47 @@ import androidx.core.content.ContextCompat;
 import se.lublin.mumla.R;
 import se.lublin.mumla.app.DrawerAdapter;
 import se.lublin.mumla.app.MumlaActivity;
+import se.lublin.mumla.telemetry.TelemetryStore;
 
 /**
- * Wrapper to create Mumla notifications.
- * Created by andrew on 08/08/14.
+ * Single persistent foreground-service notification state machine for MumlaService.
+ * Keeps the FGS alive across automatic reconnect transitions by updating via
+ * {@link NotificationManager#notify(int, Notification)} rather than dropping foreground state.
  */
 public class MumlaConnectionNotification {
     private static final String TAG = "MumlaConnNotif";
-    private static final int NOTIFICATION_ID = 1;
     private static final String BROADCAST_MUTE = "b_mute";
     private static final String BROADCAST_DEAFEN = "b_deafen";
+    private static final String BROADCAST_CANCEL_RECONNECT = "b_fgs_cancel_reconnect";
 
-    private Service mService;
-    private OnActionListener mListener;
+    private final Service mService;
+    private final OnActionListener mListener;
     private String mCustomContentText;
     private boolean mActionsShown;
+    private boolean mReconnecting;
     private boolean mShowing;
+    private boolean mForegroundActive;
     private boolean mReceiverRegistered;
     private boolean mChannelCreated;
     private String mLastRenderedContentText;
     private boolean mLastRenderedActionsShown;
+    private boolean mLastRenderedReconnecting;
 
-    private BroadcastReceiver mNotificationReceiver = new BroadcastReceiver() {
+    private final BroadcastReceiver mNotificationReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (BROADCAST_MUTE.equals(intent.getAction())) {
+            if (intent == null || intent.getAction() == null) return;
+            String action = intent.getAction();
+            if (BROADCAST_MUTE.equals(action)) {
                 mListener.onMuteToggled();
-            } else if (BROADCAST_DEAFEN.equals(intent.getAction())) {
+            } else if (BROADCAST_DEAFEN.equals(action)) {
                 mListener.onDeafenToggled();
+            } else if (BROADCAST_CANCEL_RECONNECT.equals(action)) {
+                mListener.onCancelReconnect();
             }
         }
     };
 
-    /**
-     * Creates a foreground Mumla notification for the given service.
-     * @param service The service to register a foreground notification for.
-     * @param listener An listener for notification actions.
-     * @return A new MumlaNotification instance.
-     */
     public static MumlaConnectionNotification create(Service service, String contentText,
                                                      OnActionListener listener) {
         return new MumlaConnectionNotification(service, contentText, listener);
@@ -92,6 +93,7 @@ public class MumlaConnectionNotification {
         mListener = listener;
         mCustomContentText = contentText;
         mActionsShown = false;
+        mReconnecting = false;
     }
 
     public void setCustomContentText(String text) {
@@ -102,66 +104,84 @@ public class MumlaConnectionNotification {
         mActionsShown = actionsShown;
     }
 
+    public void setReconnecting(boolean reconnecting) {
+        mReconnecting = reconnecting;
+    }
+
+    public boolean isForegroundActive() {
+        return mForegroundActive;
+    }
+
     /**
-     * Shows or updates the notification and registers the notification action button receiver.
-     * Skips redundant startForeground() IPC when content and actions have not changed.
+     * Shows or updates the persistent foreground notification.
+     * Once FGS is active, subsequent updates use {@link NotificationManager#notify} so the
+     * foreground service is never stopped/restarted across reconnect cycles.
      */
     public void show() {
         boolean contentUnchanged = (mCustomContentText == null)
                 ? (mLastRenderedContentText == null)
                 : mCustomContentText.equals(mLastRenderedContentText);
-        if (mShowing && contentUnchanged && mActionsShown == mLastRenderedActionsShown) {
+        if (mShowing && contentUnchanged
+                && mActionsShown == mLastRenderedActionsShown
+                && mReconnecting == mLastRenderedReconnecting) {
             return;
         }
 
-        createNotification();
+        Notification notification = buildNotification();
+        if (mForegroundActive) {
+            notifyInPlace(notification);
+        } else {
+            startForegroundSafely(notification);
+        }
+
         mShowing = true;
         mLastRenderedContentText = mCustomContentText;
         mLastRenderedActionsShown = mActionsShown;
+        mLastRenderedReconnecting = mReconnecting;
 
         if (!mReceiverRegistered) {
             IntentFilter filter = new IntentFilter();
             filter.addAction(BROADCAST_DEAFEN);
             filter.addAction(BROADCAST_MUTE);
+            filter.addAction(BROADCAST_CANCEL_RECONNECT);
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    mService.registerReceiver(mNotificationReceiver, filter, RECEIVER_NOT_EXPORTED);
-                } else {
-                    mService.registerReceiver(mNotificationReceiver, filter);
-                }
+                ContextCompat.registerReceiver(mService, mNotificationReceiver, filter,
+                        ContextCompat.RECEIVER_NOT_EXPORTED);
                 mReceiverRegistered = true;
             } catch (IllegalArgumentException e) {
-                // Thrown if receiver is already registered.
                 mReceiverRegistered = true;
             }
         }
     }
 
     /**
-     * Hides the notification and unregisters the action receiver.
+     * Hides the notification, stops foreground mode, and unregisters the action receiver.
+     * Should only be called on user-initiated disconnect, cancelReconnect, or service destroy.
      */
     public void hide() {
         if (mReceiverRegistered) {
             try {
                 mService.unregisterReceiver(mNotificationReceiver);
             } catch (IllegalArgumentException ignored) {
-                // Thrown if receiver is not registered.
             }
             mReceiverRegistered = false;
         }
         mShowing = false;
+        mForegroundActive = false;
+        mReconnecting = false;
         mLastRenderedContentText = null;
-        mService.stopForeground(true);
+        try {
+            mService.stopForeground(true);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "stopForeground failed", e);
+        }
         NotificationManager manager = (NotificationManager) mService.getSystemService(Context.NOTIFICATION_SERVICE);
         if (manager != null) {
-            manager.cancel(NOTIFICATION_ID);
+            manager.cancel(NotificationIds.CONNECTION);
         }
     }
 
-    /**
-     * Called to update/create the service's foreground Mumla notification.
-     */
-    private Notification createNotification() {
+    private Notification buildNotification() {
         String channelId = "";
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             channelId = "connected_channel";
@@ -181,7 +201,6 @@ public class MumlaConnectionNotification {
         NotificationCompat.Builder builder =
                 new NotificationCompat.Builder(mService, channelId);
 
-        // app name is always displayed in notification on >= O
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.M) {
             builder.setContentTitle(mService.getString(R.string.app_name));
         }
@@ -195,8 +214,13 @@ public class MumlaConnectionNotification {
         builder.setSound(null);
         builder.setVibrate(null);
 
-        if (mActionsShown) {
-            // Add notification triggers
+        if (mReconnecting) {
+            Intent cancelIntent = new Intent(BROADCAST_CANCEL_RECONNECT);
+            cancelIntent.setPackage(mService.getPackageName());
+            builder.addAction(R.drawable.ic_action_delete_dark,
+                    mService.getString(R.string.cancel_reconnect),
+                    PendingIntent.getBroadcast(mService, 3, cancelIntent, FLAG_CANCEL_CURRENT | FLAG_IMMUTABLE));
+        } else if (mActionsShown) {
             Intent muteIntent = new Intent(BROADCAST_MUTE);
             muteIntent.setPackage(mService.getPackageName());
             Intent deafenIntent = new Intent(BROADCAST_DEAFEN);
@@ -206,66 +230,75 @@ public class MumlaConnectionNotification {
                     mService.getString(R.string.mute), PendingIntent.getBroadcast(mService, 1,
                             muteIntent, FLAG_CANCEL_CURRENT | FLAG_IMMUTABLE));
             builder.addAction(R.drawable.ic_action_audio,
-                    mService.getString(R.string.deafen), PendingIntent.getBroadcast(mService, 1,
+                    mService.getString(R.string.deafen), PendingIntent.getBroadcast(mService, 2,
                             deafenIntent, FLAG_CANCEL_CURRENT | FLAG_IMMUTABLE));
         }
 
         Intent channelListIntent = new Intent(mService, MumlaActivity.class);
         channelListIntent.putExtra(MumlaActivity.EXTRA_DRAWER_FRAGMENT, DrawerAdapter.ITEM_SERVER);
-        // FLAG_CANCEL_CURRENT ensures that the extra always gets sent.
         PendingIntent pendingIntent = PendingIntent.getActivity(mService, 0,
                 channelListIntent, FLAG_CANCEL_CURRENT | FLAG_IMMUTABLE);
         builder.setContentIntent(pendingIntent);
 
-        Notification notification = builder.build();
-        startForegroundSafely(notification);
-        return notification;
+        return builder.build();
     }
 
-    /**
-     * Starts foreground service with graceful fallback for Android 14-16 (SDK 34+) background FGS restrictions.
-     * On background reconnects or before RECORD_AUDIO is granted, FOREGROUND_SERVICE_TYPE_MICROPHONE throws
-     * SecurityException; fall back to MEDIA_PLAYBACK and finally to a regular notification instead of crashing.
-     */
+    private void notifyInPlace(Notification notification) {
+        try {
+            NotificationManager manager = (NotificationManager) mService.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager != null) {
+                manager.notify(NotificationIds.CONNECTION, notification);
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Failed to update FGS notification in place", e);
+        }
+    }
+
     private void startForegroundSafely(Notification notification) {
+        TelemetryStore telemetry = TelemetryStore.getInstance(mService);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             boolean hasMicPermission = ContextCompat.checkSelfPermission(
                     mService, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
             if (hasMicPermission) {
                 try {
-                    mService.startForeground(NOTIFICATION_ID, notification, FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                    mService.startForeground(NotificationIds.CONNECTION, notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                    mForegroundActive = true;
+                    telemetry.incrementCounter("fgs_start_mic_total");
                     return;
                 } catch (SecurityException | IllegalStateException e) {
-                    Log.w(TAG, "Failed to start MICROPHONE FGS (likely background reconnect), falling back to MEDIA_PLAYBACK", e);
+                    Log.w(TAG, "Failed to start MICROPHONE FGS, falling back to MEDIA_PLAYBACK", e);
                 }
             }
             try {
-                mService.startForeground(NOTIFICATION_ID, notification, FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                mService.startForeground(NotificationIds.CONNECTION, notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                mForegroundActive = true;
+                telemetry.incrementCounter("fgs_start_media_total");
                 return;
             } catch (SecurityException | IllegalStateException e) {
                 Log.w(TAG, "Failed to start MEDIA_PLAYBACK FGS, posting regular notification instead", e);
             }
         } else {
             try {
-                mService.startForeground(NOTIFICATION_ID, notification);
+                mService.startForeground(NotificationIds.CONNECTION, notification);
+                mForegroundActive = true;
+                telemetry.incrementCounter("fgs_start_mic_total");
                 return;
             } catch (RuntimeException e) {
                 Log.w(TAG, "Failed to start foreground service, posting regular notification instead", e);
             }
         }
 
-        try {
-            NotificationManager manager = (NotificationManager) mService.getSystemService(Context.NOTIFICATION_SERVICE);
-            if (manager != null) {
-                manager.notify(NOTIFICATION_ID, notification);
-            }
-        } catch (RuntimeException e) {
-            Log.w(TAG, "Failed to post fallback notification", e);
-        }
+        mForegroundActive = false;
+        telemetry.incrementCounter("fgs_fallback_notif_total");
+        telemetry.recordEvent(TelemetryStore.EVENT_SYS_FGS_FALLBACK, Build.VERSION.SDK_INT, 0);
+        notifyInPlace(notification);
     }
 
     public interface OnActionListener {
         void onMuteToggled();
         void onDeafenToggled();
+        default void onCancelReconnect() {}
     }
 }

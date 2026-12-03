@@ -13,22 +13,16 @@ import android.util.Log;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.util.Calendar;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 import se.lublin.mumla.R;
 
 /**
- * Dedicated in-memory PCM voice announcement engine for concise time & battery alerts.
- *
- * Responsibilities:
- * - Decodes raw 16kHz 16-bit mono WAV resources in RAM (zero Flash wear, <20ms latency).
- * - Owns its own single-thread worker, AudioTrack lifecycle, and short CPU WakeLock.
- * - Automatically stops & releases MODE_STATIC tracks after playback completes so Qualcomm
- *   AudioPolicyManagerCustom stream invalidations never replay finished announcements.
- * - Supports immediate interruption via {@link #stop()} when the user presses PTT.
+ * Dedicated in-memory PCM voice announcement engine for concise time, volume, & battery alerts.
+ * Shares {@link AppExecutors} pools instead of dedicating a permanent thread, parses RIFF/WAV
+ * chunks safely, checks {@link AudioTrack#STATE_INITIALIZED}, and guards WakeLock release by
+ * playback generation to eliminate overlap races.
  */
 public class VoiceAnnouncementPlayer {
     private static final String TAG = "VoiceAnnouncementPlayer";
@@ -37,7 +31,6 @@ public class VoiceAnnouncementPlayer {
     private static final long TRACK_RELEASE_MARGIN_MS = 300L;
     private static final long LOCAL_SOUND_GUARD_MARGIN_MS = 350L;
 
-    // Pre-resolved compile-time resource tables (eliminates slow getResources().getIdentifier() lookups)
     private static final int[] HOUR_RES_IDS = {
             R.raw.hour_1, R.raw.hour_2, R.raw.hour_3, R.raw.hour_4,
             R.raw.hour_5, R.raw.hour_6, R.raw.hour_7, R.raw.hour_8,
@@ -64,7 +57,6 @@ public class VoiceAnnouncementPlayer {
 
     private final Context mAppContext;
     private final PttSoundManager.LocalSoundListener mLocalSoundListener;
-    private final ScheduledExecutorService mExecutor;
     private final PowerManager.WakeLock mWakeLock;
 
     private AudioTrack mActiveTrack;
@@ -76,11 +68,6 @@ public class VoiceAnnouncementPlayer {
     public VoiceAnnouncementPlayer(Context context, PttSoundManager.LocalSoundListener listener) {
         mAppContext = context.getApplicationContext();
         mLocalSoundListener = listener;
-        mExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "MumlaVoiceWorker");
-            t.setDaemon(true);
-            return t;
-        });
 
         PowerManager.WakeLock wl = null;
         try {
@@ -93,10 +80,6 @@ public class VoiceAnnouncementPlayer {
         mWakeLock = wl;
     }
 
-    /**
-     * Announces the current time in concise 12-hour format (e.g., "11點 25分").
-     * Ignored while PTT is active or within the 3-second debounce window.
-     */
     public void announceCurrentTime(boolean isTalking) {
         if (isTalking) {
             Log.d(TAG, "Ignore time announcement because PTT is active");
@@ -125,11 +108,6 @@ public class VoiceAnnouncementPlayer {
         enqueuePlayback(new int[]{ hourResId, minResId }, 0.25f, false);
     }
 
-    /**
-     * Announces the current volume level (0..15).
-     * For level 1..15, plays on STREAM_MUSIC so the user hears both the number and actual loudness.
-     * For level 0 (muted), plays on STREAM_ALARM at moderate gain so "零" is still clearly audible.
-     */
     public void announceVolumeLevel(int level, boolean isTalking) {
         if (isTalking) {
             Log.d(TAG, "Ignore volume announcement because PTT is active");
@@ -142,27 +120,17 @@ public class VoiceAnnouncementPlayer {
         enqueuePlayback(new int[]{ VOL_RES_IDS[clamped] }, gain, useAlarmStream);
     }
 
-    /**
-     * Plays a single battery voice alert resource.
-     */
     public void playBatteryVoice(int resId) {
         if (resId == 0) return;
         enqueuePlayback(new int[]{ resId }, 0.20f, false);
     }
 
-    /**
-     * Immediately interrupts any ongoing or pending voice announcement (e.g. when user presses PTT).
-     * Guarantees no MODE_STATIC voice AudioTrack remains in PLAYSTATE_PLAYING during HAL invalidation.
-     */
     public synchronized void stop() {
         mPlaybackGeneration++;
         releaseActiveTrackLocked();
         releaseWakeLock();
     }
 
-    /**
-     * Permanently stops playback and shuts down the background worker.
-     */
     public void release() {
         synchronized (this) {
             mReleased = true;
@@ -170,29 +138,25 @@ public class VoiceAnnouncementPlayer {
             releaseActiveTrackLocked();
             releaseWakeLock();
         }
-        mExecutor.shutdownNow();
     }
 
     private void enqueuePlayback(final int[] resIds, final float volume, final boolean useAlarmStream) {
         final long gen;
         synchronized (this) {
-            if (mReleased || mExecutor.isShutdown()) {
+            if (mReleased) {
                 return;
             }
             gen = ++mPlaybackGeneration;
         }
         acquireWakeLock(3500L);
         try {
-            mExecutor.execute(() -> playRawWavResourcesInMemory(resIds, volume, useAlarmStream, gen));
+            AppExecutors.io().execute(() -> playRawWavResourcesInMemory(resIds, volume, useAlarmStream, gen));
         } catch (Exception e) {
             Log.w(TAG, "Failed to enqueue voice announcement", e);
-            releaseWakeLock();
+            releaseWakeLockIfCurrent(gen);
         }
     }
 
-    /**
-     * Extracts raw PCM from 16kHz 16-bit Mono WAV resources and plays directly from RAM via AudioTrack.
-     */
     private void playRawWavResourcesInMemory(int[] resIds, float volume, boolean useAlarmStream, long gen) {
         AudioTrack track = null;
         try {
@@ -216,7 +180,6 @@ public class VoiceAnnouncementPlayer {
                 return;
             }
 
-            // 16000 Hz * 2 bytes/sample = 32000 bytes/sec
             long durationMs = Math.max(200L, (allPcm.length * 1000L) / (VOICE_SAMPLE_RATE * 2L));
 
             synchronized (this) {
@@ -240,6 +203,11 @@ public class VoiceAnnouncementPlayer {
                         AudioTrack.MODE_STATIC,
                         AudioManager.AUDIO_SESSION_ID_GENERATE
                 );
+                if (track.getState() != AudioTrack.STATE_INITIALIZED) {
+                    releaseTrackQuietly(track);
+                    releaseWakeLockIfCurrent(gen);
+                    return;
+                }
                 track.setVolume(volume);
             } else {
                 track = new AudioTrack(
@@ -250,6 +218,11 @@ public class VoiceAnnouncementPlayer {
                         allPcm.length,
                         AudioTrack.MODE_STATIC
                 );
+                if (track.getState() != AudioTrack.STATE_INITIALIZED) {
+                    releaseTrackQuietly(track);
+                    releaseWakeLockIfCurrent(gen);
+                    return;
+                }
                 track.setStereoVolume(volume, volume);
             }
 
@@ -268,19 +241,19 @@ public class VoiceAnnouncementPlayer {
                 mActiveTrack = track;
                 track.play();
 
-                if (!mExecutor.isShutdown()) {
-                    final AudioTrack launchedTrack = track;
-                    mReleaseFuture = mExecutor.schedule(() -> {
-                        synchronized (VoiceAnnouncementPlayer.this) {
-                            if (mActiveTrack == launchedTrack) {
-                                releaseTrackQuietly(launchedTrack);
-                                mActiveTrack = null;
-                                mReleaseFuture = null;
+                final AudioTrack launchedTrack = track;
+                mReleaseFuture = AppExecutors.scheduled().schedule(() -> {
+                    synchronized (VoiceAnnouncementPlayer.this) {
+                        if (mActiveTrack == launchedTrack) {
+                            releaseTrackQuietly(launchedTrack);
+                            mActiveTrack = null;
+                            mReleaseFuture = null;
+                            if (mPlaybackGeneration == gen) {
                                 releaseWakeLock();
                             }
                         }
-                    }, durationMs + TRACK_RELEASE_MARGIN_MS, TimeUnit.MILLISECONDS);
-                }
+                    }
+                }, durationMs + TRACK_RELEASE_MARGIN_MS, TimeUnit.MILLISECONDS);
             }
         } catch (Exception e) {
             Log.e(TAG, "Error playing in-memory voice AudioTrack: " + e.getMessage(), e);
@@ -332,24 +305,49 @@ public class VoiceAnnouncementPlayer {
 
     private static void releaseTrackQuietly(AudioTrack track) {
         if (track != null) {
-            try { track.stop(); } catch (Exception ignored) {}
+            try {
+                if (track.getState() == AudioTrack.STATE_INITIALIZED) {
+                    track.stop();
+                }
+            } catch (Exception ignored) {}
             try { track.release(); } catch (Exception ignored) {}
         }
     }
 
-    private static void appendPcmData(byte[] rawWav, ByteArrayOutputStream out) {
-        for (int i = 12; i < rawWav.length - 8; i++) {
-            if (rawWav[i] == 0x64 && rawWav[i + 1] == 0x61 && rawWav[i + 2] == 0x74 && rawWav[i + 3] == 0x61) {
-                int dataSize = (rawWav[i + 4] & 0xFF) |
-                               ((rawWav[i + 5] & 0xFF) << 8) |
-                               ((rawWav[i + 6] & 0xFF) << 16) |
-                               ((rawWav[i + 7] & 0xFF) << 24);
-                int start = i + 8;
-                int len = Math.min(dataSize, rawWav.length - start);
-                if (len > 0) {
-                    out.write(rawWav, start, len);
+    /**
+     * Parses RIFF/WAVE chunks cleanly using chunk sizes to locate the true {@code data} chunk.
+     */
+    static void appendPcmData(byte[] rawWav, ByteArrayOutputStream out) {
+        if (rawWav == null || rawWav.length < 12) {
+            return;
+        }
+        // Verify RIFF....WAVE header
+        if (rawWav[0] == 'R' && rawWav[1] == 'I' && rawWav[2] == 'F' && rawWav[3] == 'F'
+                && rawWav[8] == 'W' && rawWav[9] == 'A' && rawWav[10] == 'V' && rawWav[11] == 'E') {
+            int offset = 12;
+            while (offset + 8 <= rawWav.length) {
+                int chunkSize = (rawWav[offset + 4] & 0xFF)
+                        | ((rawWav[offset + 5] & 0xFF) << 8)
+                        | ((rawWav[offset + 6] & 0xFF) << 16)
+                        | ((rawWav[offset + 7] & 0xFF) << 24);
+                if (chunkSize < 0) {
+                    break;
                 }
-                return;
+                int dataStart = offset + 8;
+                if (rawWav[offset] == 'd' && rawWav[offset + 1] == 'a'
+                        && rawWav[offset + 2] == 't' && rawWav[offset + 3] == 'a') {
+                    int len = Math.min(chunkSize, rawWav.length - dataStart);
+                    if (len > 0) {
+                        out.write(rawWav, dataStart, len);
+                    }
+                    return;
+                }
+                // RIFF chunks are word-aligned (odd chunk sizes have 1 pad byte)
+                long nextOffset = (long) dataStart + chunkSize + (chunkSize & 1);
+                if (nextOffset <= offset || nextOffset > rawWav.length) {
+                    break;
+                }
+                offset = (int) nextOffset;
             }
         }
     }

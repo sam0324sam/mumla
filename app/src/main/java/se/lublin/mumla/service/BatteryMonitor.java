@@ -11,6 +11,7 @@ import android.util.Log;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.core.content.ContextCompat;
 
 import se.lublin.mumla.R;
 
@@ -19,7 +20,8 @@ import se.lublin.mumla.R;
  * fuel gauges on PoC walkie-talkies (e.g., Anysecu G393 / msm8909 VM_BMS):
  *
  * 1. Unplug settle window (75s): ignores charger-removal surface-voltage rebound
- *    while continuously re-baselining the threshold (except critical <= 20%).
+ *    while continuously re-baselining the threshold (except critical <= 20%, which
+ *    bypasses the settle window and triggers an immediate/debounced low-battery alert).
  * 2. Lowest-threshold collapse: when battery jumps across multiple thresholds at once
  *    (e.g. 89% -> 55%), announces only the single closest threshold (60%).
  * 3. Discharge debounce (10s): ignores brief RF TX voltage sag dips before announcing
@@ -29,12 +31,22 @@ import se.lublin.mumla.R;
 public final class BatteryMonitor {
     private static final String TAG = "BatteryMonitor";
 
-    private static final int[] THRESHOLDS = { 80, 60, 40, 20, 10, 5 };
-    private static final long UNPLUG_SETTLE_MS = 75_000L;
-    private static final long DISCHARGE_DEBOUNCE_MS = 10_000L;
-    private static final int CRITICAL_UNPLUG_THRESHOLD = 20;
-    private static final int CRITICAL_IMMEDIATE_THRESHOLD = 10;
-    private static final int HYSTERESIS_MARGIN_PERCENT = 2;
+    static final int[] THRESHOLDS = { 80, 60, 40, 20, 10, 5 };
+    static final long UNPLUG_SETTLE_MS = 75_000L;
+    static final long DISCHARGE_DEBOUNCE_MS = 10_000L;
+    static final long DEFERRED_TALK_END_DELAY_MS = 400L;
+    static final int CRITICAL_UNPLUG_THRESHOLD = 20;
+    static final int CRITICAL_IMMEDIATE_THRESHOLD = 10;
+    static final int HYSTERESIS_MARGIN_PERCENT = 2;
+
+    public interface Clock {
+        long elapsedRealtime();
+    }
+
+    public interface Scheduler {
+        void postDelayed(@NonNull Runnable r, long delayMs);
+        void removeCallbacks(@NonNull Runnable r);
+    }
 
     public static final class Snapshot {
         public final int percent;
@@ -54,8 +66,10 @@ public final class BatteryMonitor {
         void onAnnounceThreshold(int threshold, int audioResId, @NonNull Snapshot snapshot);
     }
 
+    @Nullable
     private final Context mContext;
-    private final Handler mHandler;
+    private final Clock mClock;
+    private final Scheduler mScheduler;
     private final Listener mListener;
 
     private BroadcastReceiver mReceiver;
@@ -75,13 +89,34 @@ public final class BatteryMonitor {
     private final Runnable mDeferredAnnounceRunnable = this::flushDeferredAnnouncement;
 
     public BatteryMonitor(@NonNull Context context, @NonNull Handler handler, @NonNull Listener listener) {
-        mContext = context.getApplicationContext();
-        mHandler = handler;
+        this(context.getApplicationContext(),
+                SystemClock::elapsedRealtime,
+                new Scheduler() {
+                    @Override
+                    public void postDelayed(@NonNull Runnable r, long delayMs) {
+                        handler.postDelayed(r, delayMs);
+                    }
+
+                    @Override
+                    public void removeCallbacks(@NonNull Runnable r) {
+                        handler.removeCallbacks(r);
+                    }
+                },
+                listener);
+    }
+
+    BatteryMonitor(@Nullable Context appContext,
+                   @NonNull Clock clock,
+                   @NonNull Scheduler scheduler,
+                   @NonNull Listener listener) {
+        mContext = appContext;
+        mClock = clock;
+        mScheduler = scheduler;
         mListener = listener;
     }
 
     public void start() {
-        if (mReceiver != null) return;
+        if (mReceiver != null || mContext == null) return;
         mReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
@@ -91,16 +126,18 @@ public final class BatteryMonitor {
                 }
             }
         };
-        mContext.registerReceiver(mReceiver, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        ContextCompat.registerReceiver(mContext, mReceiver,
+                new IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED);
     }
 
     public void stop() {
-        mHandler.removeCallbacks(mDebounceRunnable);
-        mHandler.removeCallbacks(mDeferredAnnounceRunnable);
+        mScheduler.removeCallbacks(mDebounceRunnable);
+        mScheduler.removeCallbacks(mDeferredAnnounceRunnable);
         mCandidateThreshold = -1;
         mDeferredThreshold = -1;
         mDeferredResId = 0;
-        if (mReceiver != null) {
+        if (mReceiver != null && mContext != null) {
             try {
                 mContext.unregisterReceiver(mReceiver);
             } catch (Exception ignored) {
@@ -110,13 +147,13 @@ public final class BatteryMonitor {
     }
 
     /**
-     * Called by MumlaService when the user releases the PTT key so any deferred
-     * battery announcement can be played cleanly after the roger tone.
+     * Called by MumlaService when the user releases the PTT key (or floor is yielded/disconnected)
+     * so any deferred battery announcement can be played cleanly after the roger tone.
      */
     public void onTalkEnded() {
         if (mDeferredResId != 0) {
-            mHandler.removeCallbacks(mDeferredAnnounceRunnable);
-            mHandler.postDelayed(mDeferredAnnounceRunnable, 400L);
+            mScheduler.removeCallbacks(mDeferredAnnounceRunnable);
+            mScheduler.postDelayed(mDeferredAnnounceRunnable, DEFERRED_TALK_END_DELAY_MS);
         }
     }
 
@@ -151,7 +188,7 @@ public final class BatteryMonitor {
         return new Snapshot(percent, voltageMv, isCharging);
     }
 
-    private void onBatteryUpdate(@NonNull Snapshot snap) {
+    void onBatteryUpdate(@NonNull Snapshot snap) {
         mLatestSnapshot = snap;
         mListener.onBatteryStatusChanged(snap);
 
@@ -171,18 +208,27 @@ public final class BatteryMonitor {
             return;
         }
 
-        long now = SystemClock.elapsedRealtime();
+        long now = mClock.elapsedRealtime();
 
-        // Transition from charging -> discharging: start settle window for voltage rebound
+        // Transition from charging -> discharging
         if (mWasCharging) {
             mWasCharging = false;
-            mUnplugSettleUntilMs = now + UNPLUG_SETTLE_MS;
-            mLastAnnouncedThreshold = computeBaselineThreshold(snap.percent);
             cancelPendingChecks();
-            Log.i(TAG, "Unplugged at " + snap.percent + "% (" + snap.voltageMv
-                    + "mV), entering " + (UNPLUG_SETTLE_MS / 1000L)
-                    + "s settle window, baseThreshold=" + mLastAnnouncedThreshold);
-            return;
+            if (snap.percent <= CRITICAL_UNPLUG_THRESHOLD) {
+                // Already critically low when unplugged: skip settle window and baseline one tier higher
+                // so the critical low-battery threshold (<= 20%) is announced instead of silently swallowed.
+                mUnplugSettleUntilMs = 0L;
+                mLastAnnouncedThreshold = computeThresholdAbove(snap.percent);
+                Log.i(TAG, "Unplugged at critical " + snap.percent + "% (" + snap.voltageMv
+                        + "mV), bypassing settle window with baseThreshold=" + mLastAnnouncedThreshold);
+            } else {
+                mUnplugSettleUntilMs = now + UNPLUG_SETTLE_MS;
+                mLastAnnouncedThreshold = computeBaselineThreshold(snap.percent);
+                Log.i(TAG, "Unplugged at " + snap.percent + "% (" + snap.voltageMv
+                        + "mV), entering " + (UNPLUG_SETTLE_MS / 1000L)
+                        + "s settle window, baseThreshold=" + mLastAnnouncedThreshold);
+                return;
+            }
         }
 
         // During settle window after unplugging, silently track real settled voltage baseline
@@ -208,7 +254,7 @@ public final class BatteryMonitor {
             if (mCandidateThreshold != -1 && snap.percent > mCandidateThreshold + HYSTERESIS_MARGIN_PERCENT) {
                 Log.d(TAG, "Voltage recovered to " + snap.percent + "%, cancelling pending "
                         + mCandidateThreshold + "% alert.");
-                mHandler.removeCallbacks(mDebounceRunnable);
+                mScheduler.removeCallbacks(mDebounceRunnable);
                 mCandidateThreshold = -1;
             }
             return;
@@ -216,7 +262,7 @@ public final class BatteryMonitor {
 
         // Critical thresholds (<= 10%) announce immediately; others wait 10s debounce for TX sag
         if (targetThreshold <= CRITICAL_IMMEDIATE_THRESHOLD) {
-            mHandler.removeCallbacks(mDebounceRunnable);
+            mScheduler.removeCallbacks(mDebounceRunnable);
             mCandidateThreshold = -1;
             triggerThreshold(targetThreshold, snap);
             return;
@@ -224,8 +270,8 @@ public final class BatteryMonitor {
 
         if (mCandidateThreshold != targetThreshold) {
             mCandidateThreshold = targetThreshold;
-            mHandler.removeCallbacks(mDebounceRunnable);
-            mHandler.postDelayed(mDebounceRunnable, DISCHARGE_DEBOUNCE_MS);
+            mScheduler.removeCallbacks(mDebounceRunnable);
+            mScheduler.postDelayed(mDebounceRunnable, DISCHARGE_DEBOUNCE_MS);
             Log.d(TAG, "Battery threshold " + targetThreshold + "% candidate (" + snap.percent
                     + "% / " + snap.voltageMv + "mV), confirming in " + (DISCHARGE_DEBOUNCE_MS / 1000L) + "s.");
         }
@@ -273,14 +319,14 @@ public final class BatteryMonitor {
     }
 
     private void cancelPendingChecks() {
-        mHandler.removeCallbacks(mDebounceRunnable);
-        mHandler.removeCallbacks(mDeferredAnnounceRunnable);
+        mScheduler.removeCallbacks(mDebounceRunnable);
+        mScheduler.removeCallbacks(mDeferredAnnounceRunnable);
         mCandidateThreshold = -1;
         mDeferredThreshold = -1;
         mDeferredResId = 0;
     }
 
-    private int computeBaselineThreshold(int percent) {
+    static int computeBaselineThreshold(int percent) {
         int baseline = -1;
         for (int t : THRESHOLDS) {
             if (percent <= t) {
@@ -288,6 +334,19 @@ public final class BatteryMonitor {
             }
         }
         return baseline;
+    }
+
+    static int computeThresholdAbove(int percent) {
+        int matchedIdx = -1;
+        for (int i = 0; i < THRESHOLDS.length; i++) {
+            if (percent <= THRESHOLDS[i]) {
+                matchedIdx = i;
+            }
+        }
+        if (matchedIdx <= 0) {
+            return -1;
+        }
+        return THRESHOLDS[matchedIdx - 1];
     }
 
     private int findLowestNewlyCrossedThreshold(int percent) {

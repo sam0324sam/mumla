@@ -19,20 +19,18 @@ package se.lublin.mumla;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.util.Log;
 import android.view.Gravity;
 
-import androidx.annotation.NonNull;
 import androidx.preference.PreferenceManager;
 
 import java.util.HashSet;
-import java.util.Iterator;
-import java.util.List;
 import java.util.Set;
 
 import se.lublin.humla.Constants;
 
 /**
- * Singleton settings class for universal access to the app's preferences.
+ * Thread-safe singleton settings class for universal access to the app's preferences.
  *
  * @author morlunk
  */
@@ -74,6 +72,7 @@ public class Settings {
 
     public static final String PREF_INPUT_RATE = "input_quality";
     public static final String DEFAULT_RATE = "48000";
+    private static final int DEFAULT_RATE_INT = 48000;
 
     public static final String PREF_INPUT_QUALITY = "input_bitrate";
     public static final int DEFAULT_INPUT_QUALITY = 40000;
@@ -104,6 +103,7 @@ public class Settings {
     public static final String PREF_HUB_TOKEN = "hub_token";
     public static final String PREF_AUTO_CHECK_UPDATE = "auto_check_update";
     public static final boolean DEFAULT_AUTO_CHECK_UPDATE = true;
+    public static final String PREF_CACHED_USERNAME = "cached_log_username";
 
     public static final String PREF_PTT_BUTTON_HEIGHT = "pttButtonHeight";
     public static final int DEFAULT_PTT_BUTTON_HEIGHT = 150;
@@ -140,6 +140,7 @@ public class Settings {
 
     public static final String PREF_FRAMES_PER_PACKET = "audio_per_packet";
     public static final String DEFAULT_FRAMES_PER_PACKET = "2";
+    private static final int DEFAULT_FRAMES_PER_PACKET_INT = 2;
 
     public static final String PREF_HALF_DUPLEX = "half_duplex";
     public static final boolean DEFAULT_HALF_DUPLEX = false;
@@ -179,25 +180,50 @@ public class Settings {
     public static final boolean DEFAULT_PEER_WIFI_LOCATION = false;
 
     static {
-        ARRAY_INPUT_METHODS = new HashSet<String>();
+        ARRAY_INPUT_METHODS = new HashSet<>();
         ARRAY_INPUT_METHODS.add(ARRAY_INPUT_METHOD_VOICE);
         ARRAY_INPUT_METHODS.add(ARRAY_INPUT_METHOD_PTT);
         ARRAY_INPUT_METHODS.add(ARRAY_INPUT_METHOD_CONTINUOUS);
     }
 
+    private static volatile Settings sInstance;
+
     private final SharedPreferences preferences;
 
     public static Settings getInstance(Context context) {
-        return new Settings(context);
+        Settings inst = sInstance;
+        if (inst == null) {
+            synchronized (Settings.class) {
+                inst = sInstance;
+                if (inst == null) {
+                    Context appCtx = context.getApplicationContext();
+                    inst = new Settings(appCtx != null ? appCtx : context);
+                    sInstance = inst;
+                }
+            }
+        }
+        return inst;
     }
 
     private Settings(Context ctx) {
         preferences = PreferenceManager.getDefaultSharedPreferences(ctx);
     }
 
+    private static int parseIntSafe(String raw, int fallback) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return fallback;
+        }
+        try {
+            return Integer.parseInt(raw.trim());
+        } catch (NumberFormatException e) {
+            Log.w(TAG, "Invalid integer preference value '" + raw + "', using fallback " + fallback);
+            return fallback;
+        }
+    }
+
     public String getInputMethod() {
         String method = preferences.getString(PREF_INPUT_METHOD, ARRAY_INPUT_METHOD_PTT);
-        if(!ARRAY_INPUT_METHODS.contains(method)) {
+        if (!ARRAY_INPUT_METHODS.contains(method)) {
             // Default to PTT for dedicated walkie-talkie devices
             method = ARRAY_INPUT_METHOD_PTT;
         }
@@ -221,7 +247,7 @@ public class Settings {
     }
 
     public void setInputMethod(String inputMethod) {
-        if(ARRAY_INPUT_METHOD_VOICE.equals(inputMethod) ||
+        if (ARRAY_INPUT_METHOD_VOICE.equals(inputMethod) ||
                 ARRAY_INPUT_METHOD_PTT.equals(inputMethod) ||
                 ARRAY_INPUT_METHOD_CONTINUOUS.equals(inputMethod)) {
             preferences.edit().putString(PREF_INPUT_METHOD, inputMethod).apply();
@@ -231,7 +257,8 @@ public class Settings {
     }
 
     public int getInputSampleRate() {
-        return Integer.parseInt(preferences.getString(Settings.PREF_INPUT_RATE, DEFAULT_RATE));
+        int rate = parseIntSafe(preferences.getString(Settings.PREF_INPUT_RATE, DEFAULT_RATE), DEFAULT_RATE_INT);
+        return rate > 0 ? rate : DEFAULT_RATE_INT;
     }
 
     public int getInputQuality() {
@@ -239,11 +266,11 @@ public class Settings {
     }
 
     public float getAmplitudeBoostMultiplier() {
-        return (float)preferences.getInt(Settings.PREF_AMPLITUDE_BOOST, DEFAULT_AMPLITUDE_BOOST)/100;
+        return (float) preferences.getInt(Settings.PREF_AMPLITUDE_BOOST, DEFAULT_AMPLITUDE_BOOST) / 100;
     }
 
     public float getDetectionThreshold() {
-        return (float)preferences.getInt(PREF_THRESHOLD, DEFAULT_THRESHOLD)/100;
+        return (float) preferences.getInt(PREF_THRESHOLD, DEFAULT_THRESHOLD) / 100;
     }
 
     public int getPushToTalkKey() {
@@ -254,49 +281,49 @@ public class Settings {
         return preferences.getString(PREF_HOT_CORNER_KEY, DEFAULT_HOT_CORNER);
     }
 
-    /**
-     * Returns whether or not the hot corner is enabled.
-     * @return true if a hot corner should be shown.
-     */
     public boolean isHotCornerEnabled() {
         return !ARRAY_HOT_CORNER_NONE.equals(preferences.getString(PREF_HOT_CORNER_KEY, DEFAULT_HOT_CORNER));
     }
 
-    /**
-     * Returns the view gravity of the hot corner, or 0 if hot corner is disabled.
-     * @return A {@link android.view.Gravity} value, or 0 if disabled.
-     */
     public int getHotCornerGravity() {
         String hc = getHotCorner();
-        if(ARRAY_HOT_CORNER_BOTTOM_LEFT.equals(hc)) {
+        if (ARRAY_HOT_CORNER_BOTTOM_LEFT.equals(hc)) {
             return Gravity.LEFT | Gravity.BOTTOM;
-        } else if(ARRAY_HOT_CORNER_BOTTOM_RIGHT.equals(hc)) {
+        } else if (ARRAY_HOT_CORNER_BOTTOM_RIGHT.equals(hc)) {
             return Gravity.RIGHT | Gravity.BOTTOM;
-        } else if(ARRAY_HOT_CORNER_TOP_LEFT.equals(hc)) {
+        } else if (ARRAY_HOT_CORNER_TOP_LEFT.equals(hc)) {
             return Gravity.LEFT | Gravity.TOP;
-        } else if(ARRAY_HOT_CORNER_TOP_RIGHT.equals(hc)) {
+        } else if (ARRAY_HOT_CORNER_TOP_RIGHT.equals(hc)) {
             return Gravity.RIGHT | Gravity.TOP;
         }
         return 0;
     }
 
-
-    /* @return the height of PTT button */
     public int getPTTButtonHeight() {
         return preferences.getInt(Settings.PREF_PTT_BUTTON_HEIGHT, DEFAULT_PTT_BUTTON_HEIGHT);
     }
 
-    /**
-     * Returns a database identifier for the default certificate, or a negative number if there is
-     * no default certificate set.
-     * @return The default certificate's ID, or a negative integer if not set.
-     */
     public long getDefaultCertificate() {
         return preferences.getLong(PREF_CERT_ID, -1);
     }
 
     public String getDefaultUsername() {
         return preferences.getString(PREF_DEFAULT_USERNAME, DEFAULT_DEFAULT_USERNAME);
+    }
+
+    public String getCachedUsername() {
+        String cached = preferences.getString(PREF_CACHED_USERNAME, "");
+        return cached != null ? cached.trim() : "";
+    }
+
+    public void setCachedUsername(String username) {
+        if (username == null || username.trim().isEmpty()) {
+            return;
+        }
+        String trimmed = username.trim();
+        if (!trimmed.equals(getCachedUsername())) {
+            preferences.edit().putString(PREF_CACHED_USERNAME, trimmed).apply();
+        }
     }
 
     public boolean isPushToTalkToggle() {
@@ -334,6 +361,7 @@ public class Settings {
     public boolean isTorEnabled() {
         return preferences.getBoolean(PREF_USE_TOR, DEFAULT_USE_TOR);
     }
+
     public void disableTor() {
         preferences.edit().putBoolean(PREF_USE_TOR, false).apply();
     }
@@ -363,7 +391,9 @@ public class Settings {
     }
 
     public int getFramesPerPacket() {
-        return Integer.parseInt(preferences.getString(PREF_FRAMES_PER_PACKET, DEFAULT_FRAMES_PER_PACKET));
+        int frames = parseIntSafe(preferences.getString(PREF_FRAMES_PER_PACKET, DEFAULT_FRAMES_PER_PACKET),
+                DEFAULT_FRAMES_PER_PACKET_INT);
+        return frames > 0 ? frames : DEFAULT_FRAMES_PER_PACKET_INT;
     }
 
     public boolean isHalfDuplex() {
@@ -402,9 +432,6 @@ public class Settings {
         return getDefaultCertificate() >= 0;
     }
 
-    /**
-     * @return true if the user count should be shown next to channels.
-     */
     public boolean shouldShowUserCount() {
         return preferences.getBoolean(PREF_SHOW_USER_COUNT, DEFAULT_SHOW_USER_COUNT);
     }
@@ -474,5 +501,4 @@ public class Settings {
     public boolean isAutoCheckUpdateEnabled() {
         return preferences.getBoolean(PREF_AUTO_CHECK_UPDATE, DEFAULT_AUTO_CHECK_UPDATE);
     }
-
 }

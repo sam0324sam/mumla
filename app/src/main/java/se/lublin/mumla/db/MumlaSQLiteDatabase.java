@@ -77,14 +77,14 @@ public class MumlaSQLiteDatabase extends SQLiteOpenHelper implements MumlaDataba
     public static final String TABLE_COMMENTS_CREATE_SQL = "CREATE TABLE IF NOT EXISTS `" + TABLE_COMMENTS + "` ("
             + "`" + COMMENTS_WHO + "` TEXT NOT NULL,"
             + "`" + COMMENTS_COMMENT + "` TEXT NOT NULL,"
-            + "`" + COMMENTS_SEEN + "` DATE NOT NULL"
+            + "`" + COMMENTS_SEEN + "` TEXT NOT NULL"
             + ");";
 
     public static final String TABLE_LOCAL_MUTE = "local_mute";
     public static final String LOCAL_MUTE_SERVER = "server";
     public static final String LOCAL_MUTE_USER = "user";
     public static final String TABLE_LOCAL_MUTE_CREATE_SQL = "CREATE TABLE IF NOT EXISTS " + TABLE_LOCAL_MUTE + " ("
-            + "`" + LOCAL_MUTE_SERVER +"` INTEGER NOT NULL,"
+            + "`" + LOCAL_MUTE_SERVER + "` INTEGER NOT NULL,"
             + "`" + LOCAL_MUTE_USER + "` INTEGER NOT NULL,"
             + "CONSTRAINT server_user UNIQUE(" + LOCAL_MUTE_SERVER + "," + LOCAL_MUTE_USER + ")"
             + ");";
@@ -93,7 +93,7 @@ public class MumlaSQLiteDatabase extends SQLiteOpenHelper implements MumlaDataba
     public static final String LOCAL_IGNORE_SERVER = "server";
     public static final String LOCAL_IGNORE_USER = "user";
     public static final String TABLE_LOCAL_IGNORE_CREATE_SQL = "CREATE TABLE IF NOT EXISTS " + TABLE_LOCAL_IGNORE + " ("
-            + "`" + LOCAL_IGNORE_SERVER +"` INTEGER NOT NULL,"
+            + "`" + LOCAL_IGNORE_SERVER + "` INTEGER NOT NULL,"
             + "`" + LOCAL_IGNORE_USER + "` INTEGER NOT NULL,"
             + "CONSTRAINT server_user UNIQUE(" + LOCAL_IGNORE_SERVER + "," + LOCAL_IGNORE_USER + ")"
             + ");";
@@ -116,12 +116,50 @@ public class MumlaSQLiteDatabase extends SQLiteOpenHelper implements MumlaDataba
     public static final Integer PRE_CERTIFICATES_DB_VERSION = 7;
     public static final Integer CURRENT_DB_VERSION = 8;
 
+    private static final char[] HEX_CHARS = "0123456789abcdef".toCharArray();
+
+    private static volatile MumlaSQLiteDatabase sInstance;
+
+    private final boolean mIsSingleton;
+
+    /**
+     * Returns the application-scoped singleton database helper with WAL enabled.
+     * Prefer this over {@code new MumlaSQLiteDatabase(context)} to avoid multi-handle lock contention.
+     */
+    public static MumlaSQLiteDatabase getInstance(Context context) {
+        MumlaSQLiteDatabase inst = sInstance;
+        if (inst == null) {
+            synchronized (MumlaSQLiteDatabase.class) {
+                inst = sInstance;
+                if (inst == null) {
+                    Context appCtx = context.getApplicationContext();
+                    inst = new MumlaSQLiteDatabase(appCtx != null ? appCtx : context, DATABASE_NAME, true);
+                    sInstance = inst;
+                }
+            }
+        }
+        return inst;
+    }
+
     public MumlaSQLiteDatabase(Context context) {
-        super(context, DATABASE_NAME, null, CURRENT_DB_VERSION);
+        this(context.getApplicationContext() != null ? context.getApplicationContext() : context,
+                DATABASE_NAME, false);
     }
 
     public MumlaSQLiteDatabase(Context context, String name) {
+        this(context.getApplicationContext() != null ? context.getApplicationContext() : context,
+                name, false);
+    }
+
+    private MumlaSQLiteDatabase(Context context, String name, boolean isSingleton) {
         super(context, name, null, CURRENT_DB_VERSION);
+        mIsSingleton = isSingleton;
+    }
+
+    @Override
+    public void onConfigure(SQLiteDatabase db) {
+        super.onConfigure(db);
+        db.enableWriteAheadLogging();
     }
 
     @Override
@@ -172,8 +210,30 @@ public class MumlaSQLiteDatabase extends SQLiteOpenHelper implements MumlaDataba
     }
 
     @Override
+    public synchronized void close() {
+        if (mIsSingleton) {
+            // Keep application-scoped singleton database open across concurrent callers.
+            return;
+        }
+        super.close();
+    }
+
+    @Override
+    public void runInTransaction(Runnable action) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            action.run();
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    @Override
     public List<Server> getServers() {
-        Cursor c = getReadableDatabase().query(
+        List<Server> servers = new ArrayList<>();
+        try (Cursor c = getReadableDatabase().query(
                 TABLE_SERVER,
                 new String[]{SERVER_ID, SERVER_NAME, SERVER_HOST,
                         SERVER_PORT, SERVER_USERNAME, SERVER_PASSWORD},
@@ -181,24 +241,18 @@ public class MumlaSQLiteDatabase extends SQLiteOpenHelper implements MumlaDataba
                 null,
                 null,
                 null,
-                null);
-
-        List<Server> servers = new ArrayList<Server>();
-
-        c.moveToFirst();
-        while (!c.isAfterLast()) {
-            Server server = new Server(c.getInt(c.getColumnIndex(SERVER_ID)),
-                    c.getString(c.getColumnIndex(SERVER_NAME)),
-                    c.getString(c.getColumnIndex(SERVER_HOST)),
-                    c.getInt(c.getColumnIndex(SERVER_PORT)),
-                    c.getString(c.getColumnIndex(SERVER_USERNAME)),
-                    c.getString(c.getColumnIndex(SERVER_PASSWORD)));
-            servers.add(server);
-            c.moveToNext();
+                null)) {
+            while (c.moveToNext()) {
+                Server server = new Server(
+                        c.getLong(0),
+                        c.getString(1),
+                        c.getString(2),
+                        c.getInt(3),
+                        c.getString(4),
+                        c.getString(5));
+                servers.add(server);
+            }
         }
-
-        c.close();
-
         return servers;
     }
 
@@ -231,39 +285,32 @@ public class MumlaSQLiteDatabase extends SQLiteOpenHelper implements MumlaDataba
 
     @Override
     public void removeServer(Server server) {
-        getWritableDatabase().delete(TABLE_SERVER, SERVER_ID + "=?",
-                new String[] { String.valueOf(server.getId()) });
-        // Clean up server-specific entries
-        getWritableDatabase().delete(TABLE_FAVOURITES, FAVOURITES_SERVER + "=?",
-                new String[] { String.valueOf(server.getId()) });
-        getWritableDatabase().delete(TABLE_TOKENS, TOKENS_SERVER + "=?",
-                new String[] { String.valueOf(server.getId()) });
-        getWritableDatabase().delete(TABLE_LOCAL_MUTE, LOCAL_MUTE_SERVER + "=?",
-                new String[] { String.valueOf(server.getId()) });
-        getWritableDatabase().delete(TABLE_LOCAL_IGNORE, LOCAL_IGNORE_SERVER + "=?",
-                new String[]{String.valueOf(server.getId())});
+        final String[] idArg = new String[]{String.valueOf(server.getId())};
+        runInTransaction(() -> {
+            SQLiteDatabase db = getWritableDatabase();
+            db.delete(TABLE_SERVER, SERVER_ID + "=?", idArg);
+            db.delete(TABLE_FAVOURITES, FAVOURITES_SERVER + "=?", idArg);
+            db.delete(TABLE_TOKENS, TOKENS_SERVER + "=?", idArg);
+            db.delete(TABLE_LOCAL_MUTE, LOCAL_MUTE_SERVER + "=?", idArg);
+            db.delete(TABLE_LOCAL_IGNORE, LOCAL_IGNORE_SERVER + "=?", idArg);
+        });
     }
 
+    @Override
     public List<Integer> getPinnedChannels(long serverId) {
-
-        final Cursor c = getReadableDatabase().query(
+        List<Integer> favourites = new ArrayList<>();
+        try (Cursor c = getReadableDatabase().query(
                 TABLE_FAVOURITES,
                 new String[]{FAVOURITES_CHANNEL},
                 FAVOURITES_SERVER + "=?",
                 new String[]{String.valueOf(serverId)},
                 null,
                 null,
-                null);
-
-        List<Integer> favourites = new ArrayList<Integer>();
-        c.moveToFirst();
-        while (!c.isAfterLast()) {
-            favourites.add(c.getInt(0));
-            c.moveToNext();
+                null)) {
+            while (c.moveToNext()) {
+                favourites.add(c.getInt(0));
+            }
         }
-
-        c.close();
-
         return favourites;
     }
 
@@ -277,33 +324,37 @@ public class MumlaSQLiteDatabase extends SQLiteOpenHelper implements MumlaDataba
 
     @Override
     public boolean isChannelPinned(long serverId, int channelId) {
-        Cursor c = getReadableDatabase().query(
+        try (Cursor c = getReadableDatabase().query(
                 TABLE_FAVOURITES,
                 new String[]{FAVOURITES_CHANNEL},
-                FAVOURITES_SERVER + "=? AND " +
-                FAVOURITES_CHANNEL + "=?",
+                FAVOURITES_SERVER + "=? AND " + FAVOURITES_CHANNEL + "=?",
                 new String[]{String.valueOf(serverId), String.valueOf(channelId)},
                 null,
                 null,
-                null);
-        c.moveToFirst();
-        return !c.isAfterLast();
+                null)) {
+            return c.moveToFirst();
+        }
     }
 
+    @Override
     public void removePinnedChannel(long serverId, int channelId) {
-        getWritableDatabase().delete(TABLE_FAVOURITES, "server = ? AND channel = ?", new String[] { Long.toString(serverId), Integer.toString(channelId)});
+        getWritableDatabase().delete(TABLE_FAVOURITES, "server = ? AND channel = ?",
+                new String[]{Long.toString(serverId), Integer.toString(channelId)});
     }
 
     @Override
     public List<String> getAccessTokens(long serverId) {
-        Cursor cursor = getReadableDatabase().query(TABLE_TOKENS, new String[] { TOKENS_VALUE }, TOKENS_SERVER+"=?", new String[] { String.valueOf(serverId) }, null, null, null);
-        cursor.moveToFirst();
-        List<String> tokens = new ArrayList<String>();
-        while(!cursor.isAfterLast()) {
-            tokens.add(cursor.getString(0));
-            cursor.moveToNext();
+        List<String> tokens = new ArrayList<>();
+        try (Cursor cursor = getReadableDatabase().query(
+                TABLE_TOKENS,
+                new String[]{TOKENS_VALUE},
+                TOKENS_SERVER + "=?",
+                new String[]{String.valueOf(serverId)},
+                null, null, null)) {
+            while (cursor.moveToNext()) {
+                tokens.add(cursor.getString(0));
+            }
         }
-        cursor.close();
         return tokens;
     }
 
@@ -317,21 +368,22 @@ public class MumlaSQLiteDatabase extends SQLiteOpenHelper implements MumlaDataba
 
     @Override
     public void removeAccessToken(long serverId, String token) {
-        getWritableDatabase().delete(TABLE_TOKENS, TOKENS_SERVER+"=? AND "+TOKENS_VALUE+"=?", new String[] {String.valueOf(serverId), token });
+        getWritableDatabase().delete(TABLE_TOKENS, TOKENS_SERVER + "=? AND " + TOKENS_VALUE + "=?",
+                new String[]{String.valueOf(serverId), token});
     }
 
     @Override
     public List<Integer> getLocalMutedUsers(long serverId) {
-        Cursor cursor = getReadableDatabase().query(TABLE_LOCAL_MUTE,
-                new String[] { LOCAL_MUTE_USER },
+        List<Integer> users = new ArrayList<>();
+        try (Cursor cursor = getReadableDatabase().query(
+                TABLE_LOCAL_MUTE,
+                new String[]{LOCAL_MUTE_USER},
                 LOCAL_MUTE_SERVER + "=?",
-                new String[] { String.valueOf(serverId) },
-                null, null, null);
-        cursor.moveToNext();
-        List<Integer> users = new ArrayList<Integer>();
-        while (!cursor.isAfterLast()) {
-            users.add(cursor.getInt(0));
-            cursor.moveToNext();
+                new String[]{String.valueOf(serverId)},
+                null, null, null)) {
+            while (cursor.moveToNext()) {
+                users.add(cursor.getInt(0));
+            }
         }
         return users;
     }
@@ -341,28 +393,28 @@ public class MumlaSQLiteDatabase extends SQLiteOpenHelper implements MumlaDataba
         ContentValues values = new ContentValues();
         values.put(LOCAL_MUTE_SERVER, serverId);
         values.put(LOCAL_MUTE_USER, userId);
-        getWritableDatabase().insert(TABLE_LOCAL_MUTE, null, values);
+        getWritableDatabase().insertWithOnConflict(TABLE_LOCAL_MUTE, null, values, SQLiteDatabase.CONFLICT_IGNORE);
     }
 
     @Override
     public void removeLocalMutedUser(long serverId, int userId) {
         getWritableDatabase().delete(TABLE_LOCAL_MUTE,
                 LOCAL_MUTE_SERVER + "=? AND " + LOCAL_MUTE_USER + "=?",
-                new String[] { String.valueOf(serverId), String.valueOf(userId) });
+                new String[]{String.valueOf(serverId), String.valueOf(userId)});
     }
 
     @Override
     public List<Integer> getLocalIgnoredUsers(long serverId) {
-        Cursor cursor = getReadableDatabase().query(TABLE_LOCAL_IGNORE,
-                new String[] { LOCAL_IGNORE_USER },
+        List<Integer> users = new ArrayList<>();
+        try (Cursor cursor = getReadableDatabase().query(
+                TABLE_LOCAL_IGNORE,
+                new String[]{LOCAL_IGNORE_USER},
                 LOCAL_IGNORE_SERVER + "=?",
-                new String[] { String.valueOf(serverId) },
-                null, null, null);
-        cursor.moveToFirst();
-        List<Integer> users = new ArrayList<Integer>();
-        while (!cursor.isAfterLast()) {
-            users.add(cursor.getInt(0));
-            cursor.moveToNext();
+                new String[]{String.valueOf(serverId)},
+                null, null, null)) {
+            while (cursor.moveToNext()) {
+                users.add(cursor.getInt(0));
+            }
         }
         return users;
     }
@@ -372,14 +424,14 @@ public class MumlaSQLiteDatabase extends SQLiteOpenHelper implements MumlaDataba
         ContentValues values = new ContentValues();
         values.put(LOCAL_IGNORE_SERVER, serverId);
         values.put(LOCAL_IGNORE_USER, userId);
-        getWritableDatabase().insert(TABLE_LOCAL_IGNORE, null, values);
+        getWritableDatabase().insertWithOnConflict(TABLE_LOCAL_IGNORE, null, values, SQLiteDatabase.CONFLICT_IGNORE);
     }
 
     @Override
     public void removeLocalIgnoredUser(long serverId, int userId) {
         getWritableDatabase().delete(TABLE_LOCAL_IGNORE,
                 LOCAL_IGNORE_SERVER + "=? AND " + LOCAL_IGNORE_USER + "=?",
-                new String[] { String.valueOf(serverId), String.valueOf(userId) });
+                new String[]{String.valueOf(serverId), String.valueOf(userId)});
     }
 
     @Override
@@ -393,56 +445,81 @@ public class MumlaSQLiteDatabase extends SQLiteOpenHelper implements MumlaDataba
 
     @Override
     public List<DatabaseCertificate> getCertificates() {
-        Cursor cursor = getReadableDatabase().query(TABLE_CERTIFICATES,
-                new String[] { COLUMN_CERTIFICATES_ID, COLUMN_CERTIFICATES_NAME },
-                null, null, null, null, null);
         List<DatabaseCertificate> certificates = new ArrayList<>();
-        cursor.moveToFirst();
-        while (!cursor.isAfterLast()) {
-            certificates.add(new DatabaseCertificate(cursor.getLong(0), cursor.getString(1)));
-            cursor.moveToNext();
+        try (Cursor cursor = getReadableDatabase().query(
+                TABLE_CERTIFICATES,
+                new String[]{COLUMN_CERTIFICATES_ID, COLUMN_CERTIFICATES_NAME},
+                null, null, null, null, null)) {
+            while (cursor.moveToNext()) {
+                certificates.add(new DatabaseCertificate(cursor.getLong(0), cursor.getString(1)));
+            }
         }
-        cursor.close();
         return certificates;
     }
 
     @Override
     public byte[] getCertificateData(long id) {
-        Cursor cursor = getReadableDatabase().query(TABLE_CERTIFICATES,
-                new String[] { COLUMN_CERTIFICATES_DATA },
+        try (Cursor cursor = getReadableDatabase().query(
+                TABLE_CERTIFICATES,
+                new String[]{COLUMN_CERTIFICATES_DATA},
                 COLUMN_CERTIFICATES_ID + "=?",
-                new String[] { String.valueOf(id) }, null, null, null);
-        if (!cursor.moveToFirst())
-            return null;
-        byte[] data = cursor.getBlob(0);
-        cursor.close();
-        return data;
+                new String[]{String.valueOf(id)}, null, null, null)) {
+            if (!cursor.moveToFirst()) {
+                return null;
+            }
+            return cursor.getBlob(0);
+        }
     }
 
     @Override
     public void removeCertificate(long id) {
         getWritableDatabase().delete(TABLE_CERTIFICATES,
                 COLUMN_CERTIFICATES_ID + "=?",
-                new String[] { String.valueOf(id) });
+                new String[]{String.valueOf(id)});
     }
 
     @Override
     public boolean isCommentSeen(String hash, byte[] commentHash) {
-        Cursor cursor = getReadableDatabase().query(TABLE_COMMENTS,
-                new String[]{COMMENTS_WHO, COMMENTS_COMMENT, COMMENTS_SEEN}, COMMENTS_WHO + "=? AND " + COMMENTS_COMMENT + "=?",
-                new String[]{hash, new String(commentHash)},
-                null, null, null);
-        boolean hasNext = cursor.moveToNext();
-        cursor.close();
-        return hasNext;
+        if (hash == null || commentHash == null) {
+            return false;
+        }
+        String commentHex = bytesToHex(commentHash);
+        try (Cursor cursor = getReadableDatabase().query(
+                TABLE_COMMENTS,
+                new String[]{COMMENTS_WHO},
+                COMMENTS_WHO + "=? AND " + COMMENTS_COMMENT + "=?",
+                new String[]{hash, commentHex},
+                null, null, null)) {
+            return cursor.moveToFirst();
+        }
     }
 
     @Override
     public void markCommentSeen(String hash, byte[] commentHash) {
-        ContentValues values = new ContentValues();
-        values.put(COMMENTS_WHO, hash);
-        values.put(COMMENTS_COMMENT, commentHash);
-        values.put(COMMENTS_SEEN, "datetime('now')");
-        getWritableDatabase().replace(TABLE_COMMENTS, null, values);
+        if (hash == null || commentHash == null) {
+            return;
+        }
+        final String commentHex = bytesToHex(commentHash);
+        runInTransaction(() -> {
+            SQLiteDatabase db = getWritableDatabase();
+            db.delete(TABLE_COMMENTS,
+                    COMMENTS_WHO + "=? AND " + COMMENTS_COMMENT + "=?",
+                    new String[]{hash, commentHex});
+            ContentValues values = new ContentValues();
+            values.put(COMMENTS_WHO, hash);
+            values.put(COMMENTS_COMMENT, commentHex);
+            values.put(COMMENTS_SEEN, String.valueOf(System.currentTimeMillis()));
+            db.insert(TABLE_COMMENTS, null, values);
+        });
+    }
+
+    static String bytesToHex(byte[] bytes) {
+        char[] out = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xFF;
+            out[i * 2] = HEX_CHARS[v >>> 4];
+            out[i * 2 + 1] = HEX_CHARS[v & 0x0F];
+        }
+        return new String(out);
     }
 }

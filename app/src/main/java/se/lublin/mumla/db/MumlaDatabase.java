@@ -75,4 +75,10 @@ public interface MumlaDatabase {
      * @param id The certificate's identifier.
      */
     void removeCertificate(long id);
+    /**
+     * Executes a batch of database mutations atomically when supported by the backing store.
+     */
+    default void runInTransaction(Runnable action) {
+        action.run();
+    }
 }

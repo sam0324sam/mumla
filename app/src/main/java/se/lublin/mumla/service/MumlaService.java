@@ -18,13 +18,12 @@
 package se.lublin.mumla.service;
 
 import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.media.AudioManager;
-import android.net.Uri;
 import android.os.Binder;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
@@ -34,21 +33,18 @@ import android.os.SystemClock;
 import android.util.Log;
 import android.widget.Toast;
 
+import androidx.annotation.NonNull;
+import androidx.core.content.ContextCompat;
 import androidx.preference.PreferenceManager;
 
-import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-
-import android.content.Context;
-import se.lublin.mumla.app.PocketLockActivity;
 
 import se.lublin.humla.Constants;
 import se.lublin.humla.HumlaService;
@@ -60,11 +56,15 @@ import se.lublin.humla.model.Message;
 import se.lublin.humla.model.TalkState;
 import se.lublin.humla.util.HumlaException;
 import se.lublin.humla.util.HumlaObserver;
+import se.lublin.mumla.BuildConfig;
 import se.lublin.mumla.R;
 import se.lublin.mumla.Settings;
+import se.lublin.mumla.app.PocketLockActivity;
 import se.lublin.mumla.service.ipc.TalkBroadcastReceiver;
-import se.lublin.mumla.util.HtmlUtils;
+import se.lublin.mumla.telemetry.TelemetryStore;
+import se.lublin.mumla.util.AppExecutors;
 import se.lublin.mumla.util.PttSoundManager;
+import se.lublin.mumla.util.RemoteLogUploader;
 import se.lublin.mumla.util.VoiceAnnouncementPlayer;
 
 /**
@@ -77,18 +77,23 @@ public class MumlaService extends HumlaService implements
         MumlaReconnectNotification.OnActionListener, IMumlaService {
     private static final String TAG = MumlaService.class.getName();
 
+    public static final String ACTION_BOOT_START = "se.lublin.mumla.action.BOOT_START";
+
     /** Undocumented constant that permits a proximity-sensing wake lock. */
     public static final int PROXIMITY_SCREEN_OFF_WAKE_LOCK = 32;
-    public static final int TTS_THRESHOLD = 250; // Maximum number of characters to read
     public static final int RECONNECT_DELAY = 10000;
     private static final int MAX_MESSAGE_LOG_SIZE = 200; // Prevent unbounded RAM growth during multi-week uptime
 
+    private final Object mMessageLogLock = new Object();
+    private final List<IChatMessage> mMessageLog = new ArrayList<>();
+
     private void appendMessageLog(IChatMessage msg) {
-        if (mMessageLog == null) return;
-        if (mMessageLog.size() >= MAX_MESSAGE_LOG_SIZE) {
-            mMessageLog.remove(0);
+        synchronized (mMessageLogLock) {
+            if (mMessageLog.size() >= MAX_MESSAGE_LOG_SIZE) {
+                mMessageLog.remove(0);
+            }
+            mMessageLog.add(msg);
         }
-        mMessageLog.add(msg);
     }
 
     private Settings mSettings;
@@ -104,7 +109,6 @@ public class MumlaService extends HumlaService implements
      * This should serve as a hint not to bother the user.
      */
     private boolean mErrorShown;
-    private List<IChatMessage> mMessageLog;
     private boolean mSuppressNotifications;
 
     private static volatile MumlaService sInstance;
@@ -116,6 +120,7 @@ public class MumlaService extends HumlaService implements
     private long mLastIncomingVoiceEndTime = 0;
     private long mLastBusyToastTime = 0;
     private volatile long mLastLocalSoundEndTime = 0;
+    private boolean mPttWatchdogHeld = false;
 
     public synchronized void markLocalSoundPlaying(long durationMs) {
         long end = SystemClock.elapsedRealtime() + durationMs;
@@ -126,10 +131,10 @@ public class MumlaService extends HumlaService implements
 
     // High-speed cached ALSA playback status nodes (zero-allocation scan + Move-to-Front)
     private static final Set<String> PREFERRED_ALSA_PCM_NODES = new HashSet<>(Arrays.asList(
-        "pcm0p", "pcm1p", "pcm3p", "pcm4p", "pcm12p", "pcm14p", "pcm18p", "pcm36p"
+            "pcm0p", "pcm1p", "pcm3p", "pcm4p", "pcm12p", "pcm14p", "pcm18p", "pcm36p"
     ));
     private static final byte[] RUNNING_ASCII = { 'R', 'U', 'N', 'N', 'I', 'N', 'G' };
-    private String[] mAlsaPlaybackPaths = new String[0];
+    private volatile String[] mAlsaPlaybackPaths = new String[0];
     private final byte[] mAlsaReadBuf = new byte[32];
 
     // Dedicated in-memory WAV player for time & battery voice announcements
@@ -140,6 +145,11 @@ public class MumlaService extends HumlaService implements
     // Battery & voltage monitor (unplug settle window, TX-sag debounce, PTT deferral)
     private BatteryMonitor mBatteryMonitor;
 
+    // Decoupled hardware key bridge (WindowManager logcat) + dual-path PTT debouncer
+    private HardwareKeyBridge mHardwareKeyBridge;
+    private PttEventDebouncer mPttDebouncer;
+    private BroadcastReceiver mAuxCommandReceiver;
+
     // Time-Out Timer (TOT 60s)
     private static final long TOT_TIMEOUT_MS = 60000;
     private final Runnable mTotRunnable = new Runnable() {
@@ -147,6 +157,9 @@ public class MumlaService extends HumlaService implements
         public void run() {
             if (isTalking()) {
                 Log.w(TAG, "TOT Limit (60s) reached! Force talk OFF to free channel");
+                TelemetryStore telemetry = TelemetryStore.getInstance(MumlaService.this);
+                telemetry.incrementCounter("ptt_tot_cutoff_total");
+                telemetry.recordEvent("PTT-304", 60, 0);
                 onTalkKeyUp();
                 playTotWarningTone();
                 showFloorBusyToast("發話超時 (60s) 強制切斷");
@@ -154,58 +167,83 @@ public class MumlaService extends HumlaService implements
         }
     };
 
-    // Background Logcat Monitor (G393 WindowManager PTT, F4 long press, & Vol+ in sleep)
-    private Thread mLogcatThread;
-    private volatile boolean mLogcatRunning = false;
-    private Process mLogcatProcess;
-    private BroadcastReceiver mAuxCommandReceiver;
-
-    // Pre-allocated runnables for zero-allocation logcat dispatch
-    private final Runnable mLogcatTalkDownRunnable = this::onTalkKeyDown;
-    private final Runnable mLogcatTalkUpRunnable = this::onTalkKeyUp;
-    private final Runnable mLogcatPocketLockRunnable = this::triggerPocketLock;
-    private final Runnable mLogcatVolDownPressRunnable = PocketLockActivity::notifyHardwareVolumeDownPress;
-    private final Runnable mLogcatVolUpDownRunnable = () -> PocketLockActivity.notifyHardwareVolumeUpEvent(true);
-    private final Runnable mLogcatVolUpUpRunnable = () -> PocketLockActivity.notifyHardwareVolumeUpEvent(false);
-    private final Runnable mLogcatDpadDownPressRunnable = PocketLockActivity::notifyHardwareDpadDownPress;
-
-    private HumlaObserver mObserver = new HumlaObserver() {
+    private final HumlaObserver mObserver = new HumlaObserver() {
         @Override
         public void onConnecting() {
-            // Remove old notification left from reconnect,
-            if (mReconnectNotification != null) {
-                mReconnectNotification.hide();
-                mReconnectNotification = null;
-            }
+            hideReconnectNotification();
 
-            mNotification = MumlaConnectionNotification.create(MumlaService.this,
-                    getString(R.string.mumlaConnecting),
-                    MumlaService.this);
+            if (mNotification == null) {
+                mNotification = MumlaConnectionNotification.create(MumlaService.this,
+                        getString(R.string.mumlaConnecting),
+                        MumlaService.this);
+            } else {
+                mNotification.setReconnecting(false);
+                mNotification.setActionsShown(false);
+                mNotification.setCustomContentText(getString(R.string.mumlaConnecting));
+            }
             mNotification.show();
+
+            if (isReconnecting()) {
+                TelemetryStore.getInstance(MumlaService.this).incrementCounter("reconnect_attempt_total");
+            }
 
             mErrorShown = false;
         }
 
         @Override
         public void onConnected() {
-            if (mNotification != null) {
-                mNotification.setCustomContentText(getString(R.string.connected));
-                mNotification.setActionsShown(true);
-                mNotification.show();
+            if (mNotification == null) {
+                mNotification = MumlaConnectionNotification.create(MumlaService.this,
+                        getString(R.string.connected),
+                        MumlaService.this);
             }
+            mNotification.setReconnecting(false);
+            mNotification.setCustomContentText(getString(R.string.connected));
+            mNotification.setActionsShown(true);
+            mNotification.show();
         }
 
         @Override
         public void onDisconnected(HumlaException e) {
+            stopTalkingAndCleanup();
+
+            TelemetryStore telemetry = TelemetryStore.getInstance(MumlaService.this);
+            if (e != null) {
+                telemetry.incrementCounter("disconnect_total");
+                int reasonOrd = e.getReason() != null ? e.getReason().ordinal() : -1;
+                telemetry.recordEvent("NET-101", reasonOrd, isReconnecting() ? 1 : 0);
+            }
+
+            if (e != null && isReconnecting()) {
+                // P0 FGS Keep-Alive: keep the single persistent FGS notification alive across
+                // automatic reconnects by updating it in place (NEVER call stopForeground(true)!).
+                hideReconnectNotification();
+                if (mNotification == null) {
+                    mNotification = MumlaConnectionNotification.create(MumlaService.this,
+                            getString(R.string.mumlaConnecting),
+                            MumlaService.this);
+                }
+                String reconnectText = (e.getMessage() != null && !e.getMessage().isEmpty())
+                        ? getString(R.string.attempting_reconnect, e.getMessage())
+                        : getString(R.string.mumlaConnecting);
+                mNotification.setReconnecting(true);
+                mNotification.setActionsShown(false);
+                mNotification.setCustomContentText(reconnectText);
+                mNotification.show();
+                return;
+            }
+
+            // User-initiated disconnect (e == null) or auto-reconnect disabled: drop FGS cleanly
             if (mNotification != null) {
                 mNotification.hide();
                 mNotification = null;
             }
+            hideReconnectNotification();
             if (e != null && !mSuppressNotifications) {
                 mReconnectNotification =
                         MumlaReconnectNotification.show(MumlaService.this,
                                 e.getMessage(),
-                                isReconnecting(), MumlaService.this);
+                                false, MumlaService.this);
             }
         }
 
@@ -276,13 +314,14 @@ public class MumlaService extends HumlaService implements
 
         @Override
         public void onPermissionDenied(String reason) {
-            if(mNotification != null && !mSuppressNotifications) {
+            if (mNotification != null && !mSuppressNotifications) {
                 mNotification.show();
             }
         }
 
         @Override
         public void onUserTalkStateUpdated(IUser user) {
+            if (user == null) return;
             int selfSession = -1;
             try {
                 selfSession = getSessionId();
@@ -307,11 +346,13 @@ public class MumlaService extends HumlaService implements
                 if (currentChannel != null && user.getChannel() != null &&
                         user.getChannel().getId() == currentChannel.getId()) {
                     if (user.getTalkState() != TalkState.PASSIVE) {
-                        // Someone else is speaking in our channel!
-                        // If we are currently transmitting, arbitrate collision: yield floor immediately!
+                        // Someone else is speaking in our channel -> yield floor immediately!
                         if (isTalking()) {
                             Log.w(TAG, "Floor conflict detected! Yielding floor to remote user: " + user.getName());
-                            setTalkingState(false);
+                            TelemetryStore telemetry = TelemetryStore.getInstance(MumlaService.this);
+                            telemetry.incrementCounter("ptt_floor_yield_total");
+                            telemetry.recordEvent("PTT-303", user.getSession(), 0);
+                            stopTalkingAndCleanup();
                             if (mPttSoundManager != null) {
                                 mPttSoundManager.playBusyTone();
                             }
@@ -327,9 +368,26 @@ public class MumlaService extends HumlaService implements
     };
 
     @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && (ACTION_BOOT_START.equals(intent.getAction())
+                || ACTION_CONNECT.equals(intent.getAction()))) {
+            // Honor Android 8+ startForegroundService() 5s contract synchronously
+            if (mNotification == null) {
+                mNotification = MumlaConnectionNotification.create(
+                        this, getString(R.string.mumlaConnecting), this);
+            }
+            if (!mNotification.isForegroundActive()) {
+                mNotification.show();
+            }
+        }
+        return super.onStartCommand(intent, flags, startId);
+    }
+
+    @Override
     public void onCreate() {
         super.onCreate();
         mUiHandler = new Handler(Looper.getMainLooper());
+        TelemetryStore.getInstance(this).markSessionAlive(BuildConfig.GIT_SHA);
         registerObserver(mObserver);
 
         // Register for preference changes
@@ -338,10 +396,10 @@ public class MumlaService extends HumlaService implements
         SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(this);
         preferences.registerOnSharedPreferenceChangeListener(this);
 
-        mMessageLog = new ArrayList<>();
         mMessageNotification = new MumlaMessageNotification(MumlaService.this);
+        mPttDebouncer = new PttEventDebouncer();
 
-        // Initialize zero-latency PTT sound synthesizer, voice announcement player & cached ALSA paths
+        // Initialize zero-latency PTT sound synthesizer (async pre-warm), voice player & cached ALSA paths
         mPttSoundManager = new PttSoundManager(this::markLocalSoundPlaying);
         mVoiceAnnouncementPlayer = new VoiceAnnouncementPlayer(this, this::markLocalSoundPlaying);
         try {
@@ -351,7 +409,7 @@ public class MumlaService extends HumlaService implements
                 mToneWakeLock.setReferenceCounted(false);
             }
         } catch (Exception ignored) {}
-        initAlsaPlaybackPaths();
+        AppExecutors.io().execute(this::initAlsaPlaybackPaths);
 
         // Register PTT broadcast receiver (Anysecu hardware key + Mumla standard IPC)
         mTalkReceiver = new TalkBroadcastReceiver(this);
@@ -361,15 +419,53 @@ public class MumlaService extends HumlaService implements
         pttFilter.addAction(TalkBroadcastReceiver.BROADCAST_PTT_UP);
         pttFilter.addAction("android.intent.action.PTT.down");
         pttFilter.addAction("android.intent.action.PTT.up");
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            registerReceiver(mTalkReceiver, pttFilter, RECEIVER_EXPORTED);
-        } else {
-            registerReceiver(mTalkReceiver, pttFilter);
-        }
+        ContextCompat.registerReceiver(this, mTalkReceiver, pttFilter, ContextCompat.RECEIVER_EXPORTED);
 
         sInstance = this;
         initBatteryMonitoring();
-        startLogcatMonitor();
+
+        mHardwareKeyBridge = new HardwareKeyBridge(this, mUiHandler, new HardwareKeyBridge.Callback() {
+            @Override
+            public void onPttDown(@NonNull PttEventDebouncer.Source source) {
+                onPttDownFromSource(source);
+            }
+
+            @Override
+            public void onPttUp(@NonNull PttEventDebouncer.Source source) {
+                onPttUpFromSource(source);
+            }
+
+            @Override
+            public void onPocketLockTriggered() {
+                triggerPocketLock();
+            }
+
+            @Override
+            public boolean isPocketLocked() {
+                return PocketLockActivity.isLocked();
+            }
+
+            @Override
+            public void onPocketVolDownPress() {
+                PocketLockActivity.notifyHardwareVolumeDownPress();
+            }
+
+            @Override
+            public void onPocketVolUpEvent(boolean isDown) {
+                PocketLockActivity.notifyHardwareVolumeUpEvent(isDown);
+            }
+
+            @Override
+            public void onPocketDpadDownPress() {
+                PocketLockActivity.notifyHardwareDpadDownPress();
+            }
+
+            @Override
+            public void onPocketOtherKeyPress(int keyCode) {
+                PocketLockActivity.notifyHardwareOtherKeyPress(keyCode);
+            }
+        });
+        mHardwareKeyBridge.start();
 
         // Register auxiliary broadcast commands (ANNOUNCE_TIME, POCKET_LOCK)
         mAuxCommandReceiver = new BroadcastReceiver() {
@@ -387,15 +483,11 @@ public class MumlaService extends HumlaService implements
         IntentFilter auxFilter = new IntentFilter();
         auxFilter.addAction("se.lublin.mumla.action.ANNOUNCE_TIME");
         auxFilter.addAction("se.lublin.mumla.action.POCKET_LOCK");
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            registerReceiver(mAuxCommandReceiver, auxFilter, RECEIVER_EXPORTED);
-        } else {
-            registerReceiver(mAuxCommandReceiver, auxFilter);
-        }
+        ContextCompat.registerReceiver(this, mAuxCommandReceiver, auxFilter, ContextCompat.RECEIVER_NOT_EXPORTED);
 
         // Start Timezone Guardian (IP auto-calibration & hourly system timezone guard)
         TimezoneGuardianManager.getInstance(this).start();
-        // Start Low-Power 5-Minute GPS Beacon Manager
+        // Start Low-Power GPS Beacon Manager
         GpsBeaconManager.getInstance(this).start(this);
     }
 
@@ -408,7 +500,13 @@ public class MumlaService extends HumlaService implements
     public void onDestroy() {
         GpsBeaconManager.getInstance(this).stop();
         TimezoneGuardianManager.getInstance(this).stop();
-        stopLogcatMonitor();
+        if (mHardwareKeyBridge != null) {
+            mHardwareKeyBridge.stop();
+            mHardwareKeyBridge = null;
+        }
+        stopTalkingAndCleanup();
+        setProximitySensorOn(false);
+
         if (mBatteryMonitor != null) {
             mBatteryMonitor.stop();
             mBatteryMonitor = null;
@@ -433,17 +531,16 @@ public class MumlaService extends HumlaService implements
             mNotification.hide();
             mNotification = null;
         }
-        if (mReconnectNotification != null) {
-            mReconnectNotification.hide();
-            mReconnectNotification = null;
-        }
+        hideReconnectNotification();
 
         SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(this);
         preferences.unregisterOnSharedPreferenceChangeListener(this);
-        try {
-            unregisterReceiver(mTalkReceiver);
-        } catch (IllegalArgumentException e) {
-            e.printStackTrace();
+        if (mTalkReceiver != null) {
+            try {
+                unregisterReceiver(mTalkReceiver);
+            } catch (IllegalArgumentException ignored) {
+            }
+            mTalkReceiver = null;
         }
 
         if (mPttSoundManager != null) {
@@ -452,8 +549,11 @@ public class MumlaService extends HumlaService implements
         }
 
         unregisterObserver(mObserver);
-        mMessageLog = null;
-        mMessageNotification.dismiss();
+        clearMessageLog();
+        if (mMessageNotification != null) {
+            mMessageNotification.dismiss();
+        }
+        TelemetryStore.getInstance(this).markSessionCleanExit();
         super.onDestroy();
     }
 
@@ -466,8 +566,16 @@ public class MumlaService extends HumlaService implements
             return;
         }
 
+        // Cache active username for crash-safe reporting (zero SQLite in CrashLogHandler)
+        try {
+            IUser self = getSessionUser();
+            if (self != null && self.getName() != null) {
+                RemoteLogUploader.cacheUsername(this, self.getName());
+            }
+        } catch (Exception ignored) {}
+
         // Restore mute/deafen state
-        if(mSettings.isMuted() || mSettings.isDeafened()) {
+        if (mSettings.isMuted() || mSettings.isDeafened()) {
             setSelfMuteDeafState(mSettings.isMuted(), mSettings.isDeafened());
         }
 
@@ -477,16 +585,20 @@ public class MumlaService extends HumlaService implements
         }
 
         GpsBeaconManager.getInstance(this).onServerSynchronized();
+        RemoteLogUploader.uploadPendingCrashIfAny(this);
     }
 
     @Override
     public void onConnectionDisconnected(HumlaException e) {
+        stopTalkingAndCleanup();
         super.onConnectionDisconnected(e);
 
         setProximitySensorOn(false);
 
         clearMessageLog();
-        mMessageNotification.dismiss();
+        if (mMessageNotification != null) {
+            mMessageNotification.dismiss();
+        }
     }
 
     /**
@@ -495,18 +607,20 @@ public class MumlaService extends HumlaService implements
      */
     @Override
     public void onSharedPreferenceChanged(SharedPreferences sharedPreferences, String key) {
+        if (key == null) {
+            return;
+        }
         Bundle changedExtras = new Bundle();
         boolean requiresReconnect = false;
         switch (key) {
             case Settings.PREF_INPUT_METHOD:
-                /* Convert input method defined in settings to an integer format used by Humla. */
                 int inputMethod = mSettings.getHumlaInputMethod();
                 changedExtras.putInt(HumlaService.EXTRAS_TRANSMIT_MODE, inputMethod);
                 break;
             case Settings.PREF_HANDSET_MODE:
                 setProximitySensorOn(isConnectionEstablished() && mSettings.isHandsetMode());
                 changedExtras.putInt(HumlaService.EXTRAS_AUDIO_STREAM, mSettings.isHandsetMode() ?
-                                     AudioManager.STREAM_VOICE_CALL : AudioManager.STREAM_MUSIC);
+                        AudioManager.STREAM_VOICE_CALL : AudioManager.STREAM_MUSIC);
                 break;
             case Settings.PREF_THRESHOLD:
                 changedExtras.putFloat(HumlaService.EXTRAS_DETECTION_THRESHOLD,
@@ -517,6 +631,7 @@ public class MumlaService extends HumlaService implements
                         mSettings.getAmplitudeBoostMultiplier());
                 break;
             case Settings.PREF_HALF_DUPLEX:
+                changedExtras.putInt(HumlaService.EXTRAS_TRANSMIT_MODE, mSettings.getHumlaInputMethod());
                 changedExtras.putBoolean(EXTRAS_HALF_DUPLEX, mSettings.isHalfDuplex());
                 break;
             case Settings.PREF_PREPROCESSOR_ENABLED:
@@ -543,16 +658,16 @@ public class MumlaService extends HumlaService implements
             case Settings.PREF_FORCE_TCP:
             case Settings.PREF_USE_TOR:
             case Settings.PREF_DISABLE_OPUS:
-                // These are settings we flag as 'requiring reconnect'.
                 requiresReconnect = true;
+                break;
+            default:
                 break;
         }
         if (changedExtras.size() > 0) {
             try {
-                // Reconfigure the service appropriately.
                 requiresReconnect |= configureExtras(changedExtras);
             } catch (AudioException e) {
-                e.printStackTrace();
+                Log.w(TAG, "Failed to reconfigure audio extras", e);
             }
         }
 
@@ -561,14 +676,43 @@ public class MumlaService extends HumlaService implements
         }
     }
 
-    private void setProximitySensorOn(boolean on) {
-        if(on) {
+    private synchronized void setProximitySensorOn(boolean on) {
+        if (on) {
+            if (mProximityLock != null) {
+                try {
+                    if (mProximityLock.isHeld()) {
+                        mProximityLock.release();
+                    }
+                } catch (Exception ignored) {}
+                mProximityLock = null;
+            }
             PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-            mProximityLock = pm.newWakeLock(PROXIMITY_SCREEN_OFF_WAKE_LOCK, "Mumla:Proximity");
-            mProximityLock.acquire();
+            if (pm != null) {
+                try {
+                    mProximityLock = pm.newWakeLock(PROXIMITY_SCREEN_OFF_WAKE_LOCK, "Mumla:Proximity");
+                    mProximityLock.setReferenceCounted(false);
+                    mProximityLock.acquire();
+                } catch (Exception e) {
+                    Log.w(TAG, "Failed to acquire proximity WakeLock", e);
+                    mProximityLock = null;
+                }
+            }
         } else {
-            if(mProximityLock != null) mProximityLock.release();
-            mProximityLock = null;
+            if (mProximityLock != null) {
+                try {
+                    if (mProximityLock.isHeld()) {
+                        mProximityLock.release();
+                    }
+                } catch (Exception ignored) {}
+                mProximityLock = null;
+            }
+        }
+    }
+
+    private void hideReconnectNotification() {
+        if (mReconnectNotification != null) {
+            mReconnectNotification.hide();
+            mReconnectNotification = null;
         }
     }
 
@@ -591,6 +735,11 @@ public class MumlaService extends HumlaService implements
     }
 
     @Override
+    public void onCancelReconnect() {
+        cancelReconnect();
+    }
+
+    @Override
     public void onReconnectNotificationDismissed() {
         mErrorShown = true;
     }
@@ -602,25 +751,26 @@ public class MumlaService extends HumlaService implements
 
     @Override
     public void cancelReconnect() {
-        if (mReconnectNotification != null) {
-            mReconnectNotification.hide();
-            mReconnectNotification = null;
-        }
+        hideReconnectNotification();
         super.cancelReconnect();
+        if (!isConnected() && mNotification != null) {
+            mNotification.hide();
+            mNotification = null;
+        }
     }
 
     @Override
     public void clearChatNotifications() {
-        mMessageNotification.dismiss();
+        if (mMessageNotification != null) {
+            mMessageNotification.dismiss();
+        }
     }
 
     @Override
     public void markErrorShown() {
         mErrorShown = true;
-        // Dismiss the reconnection prompt if a reconnection isn't in progress.
         if (mReconnectNotification != null && !isReconnecting()) {
-            mReconnectNotification.hide();
-            mReconnectNotification = null;
+            hideReconnectNotification();
         }
     }
 
@@ -633,12 +783,7 @@ public class MumlaService extends HumlaService implements
         long now = SystemClock.elapsedRealtime();
         if (now - mLastBusyToastTime > 1500) {
             mLastBusyToastTime = now;
-            mUiHandler.post(new Runnable() {
-                @Override
-                public void run() {
-                    Toast.makeText(getApplicationContext(), message, Toast.LENGTH_SHORT).show();
-                }
-            });
+            mUiHandler.post(() -> Toast.makeText(getApplicationContext(), message, Toast.LENGTH_SHORT).show());
         }
     }
 
@@ -654,7 +799,6 @@ public class MumlaService extends HumlaService implements
                     File[] pcms = card.listFiles();
                     if (pcms == null) continue;
                     for (File pcm : pcms) {
-                        // Playback nodes strictly end with "p" (never "c" capture nodes)
                         String pcmName = pcm.getName();
                         if (!pcm.isDirectory() || !pcmName.endsWith("p")) continue;
                         File[] subs = pcm.listFiles();
@@ -711,10 +855,8 @@ public class MumlaService extends HumlaService implements
                 String path = paths[i];
                 try (FileInputStream fis = new FileInputStream(path)) {
                     int n = fis.read(mAlsaReadBuf);
-                    // Idle nodes start with "closed"; skip immediately on first byte 'c'
                     if (n >= RUNNING_ASCII.length && mAlsaReadBuf[0] != 'c' && containsRunningAscii(mAlsaReadBuf, n)) {
                         if (i > 0) {
-                            // Move-to-Front heuristic: keep active playback node at index 0
                             paths[i] = paths[0];
                             paths[0] = path;
                         }
@@ -749,37 +891,29 @@ public class MumlaService extends HumlaService implements
 
     /**
      * Comprehensive 4-tier check to determine if the channel floor is busy:
-     * 1. Channel state: Any remote user in the current channel is speaking (TALKING/SHOUTING/WHISPERING).
+     * 1. Channel state: Any remote user in the current channel is speaking.
      * 2. AudioOutput state: Actively decoding or playing voice stream packets within last 400ms.
      * 3. Hardware ALSA state: Linux sound card playback is in RUNNING state.
-     * 4. Floor Hang Time: Guard interval (300ms) after the last speaker stopped to avoid clipping tail.
+     * 4. Floor Hang Time: Guard interval (300ms) after the last speaker stopped.
      */
     public boolean isFloorBusy() {
-        // 1. Channel users check
         if (isChannelBusy()) {
             Log.w(TAG, "Floor busy: Channel has active remote speaker");
             return true;
         }
-
-        // 2. AudioOutput active speech check
         if (isAudioOutputActive()) {
             Log.w(TAG, "Floor busy: AudioOutput is receiving/playing remote voice");
             return true;
         }
-
-        // 3. Hardware ALSA playback check
         if (isAlsaBusy()) {
             Log.w(TAG, "Floor busy: Hardware ALSA playback is RUNNING");
             return true;
         }
-
-        // 4. Floor Hang Time (300ms cooldown after remote speech ends)
         long now = SystemClock.elapsedRealtime();
         if (now - mLastIncomingVoiceEndTime < 300) {
             Log.w(TAG, "Floor busy: Floor Hang Time cooldown (300ms)");
             return true;
         }
-
         return false;
     }
 
@@ -788,11 +922,37 @@ public class MumlaService extends HumlaService implements
     }
 
     /**
-     * Called when a user presses a talk key down (Anysecu PTT hardware key or screen widget).
-     * Enforces Strict Exclusive Floor Control (搶MIC機制) and plays Talk Permit Tone when granted.
+     * Source-aware entry point for hardware PTT DOWN events (BroadcastReceiver & Logcat bridge).
+     * Deduplicates dual-path triggers within 80ms to eliminate double busy tones and state races.
      */
+    public void onPttDownFromSource(@NonNull PttEventDebouncer.Source source) {
+        if (mPttDebouncer != null && !mPttDebouncer.shouldAcceptDown(source)) {
+            TelemetryStore telemetry = TelemetryStore.getInstance(this);
+            telemetry.incrementCounter("ptt_duplicate_deduped_total");
+            telemetry.recordEvent("PTT-306", source.ordinal(), 1);
+            Log.d(TAG, "Suppressed duplicate PTT DOWN from " + source);
+            return;
+        }
+        onTalkKeyDown();
+    }
+
+    /**
+     * Source-aware entry point for hardware PTT UP events (BroadcastReceiver & Logcat bridge).
+     */
+    public void onPttUpFromSource(@NonNull PttEventDebouncer.Source source) {
+        if (mPttDebouncer != null && !mPttDebouncer.shouldAcceptUp(source)) {
+            TelemetryStore telemetry = TelemetryStore.getInstance(this);
+            telemetry.incrementCounter("ptt_duplicate_deduped_total");
+            telemetry.recordEvent("PTT-306", source.ordinal(), 0);
+            Log.d(TAG, "Suppressed duplicate PTT UP from " + source);
+            return;
+        }
+        onTalkKeyUp();
+    }
+
     @Override
     public void onTalkKeyDown() {
+        long pttStartMs = SystemClock.elapsedRealtime();
         Log.d(TAG, "onTalkKeyDown triggered");
 
         // 0. Auto-switch to PTT mode defensively if not already in PTT
@@ -808,9 +968,13 @@ public class MumlaService extends HumlaService implements
             }
         }
 
+        TelemetryStore telemetry = TelemetryStore.getInstance(this);
+
         // 1. Connection check: if not established or synchronized, reject with busy/reject tone
         if (!isConnectionEstablished() || !isSynchronized()) {
             Log.w(TAG, "PTT rejected: Client not connected or not synchronized yet");
+            telemetry.incrementCounter("ptt_reject_total");
+            telemetry.recordEvent("PTT-301", 0, 0);
             if (mPttSoundManager != null) {
                 mPttSoundManager.playBusyTone();
             }
@@ -821,6 +985,8 @@ public class MumlaService extends HumlaService implements
         // 2. Strict Exclusive Floor Control (搶MIC機制): prevent interrupting active incoming voice
         if (isFloorBusy()) {
             Log.w(TAG, "PTT rejected: Channel is busy with active speaker");
+            telemetry.incrementCounter("ptt_reject_total");
+            telemetry.recordEvent("PTT-302", 0, 0);
             if (mPttSoundManager != null) {
                 mPttSoundManager.playBusyTone();
             }
@@ -830,8 +996,6 @@ public class MumlaService extends HumlaService implements
 
         // 3. Grant talk permit
         if (!isTalking()) {
-            // Stop any active local voice announcement or lingering static tone BEFORE
-            // starting hardware mic capture, which triggers Qualcomm HAL stream invalidation.
             if (mVoiceAnnouncementPlayer != null) {
                 mVoiceAnnouncementPlayer.stop();
             }
@@ -839,6 +1003,13 @@ public class MumlaService extends HumlaService implements
                 mPttSoundManager.stopAllActiveTones();
             }
             setTalkingState(true);
+            if (!mPttWatchdogHeld) {
+                mPttWatchdogHeld = true;
+                telemetry.startMainLooperWatchdog();
+            }
+            telemetry.incrementCounter("ptt_granted_total");
+            telemetry.recordLatencyMs("ptt_keydown_to_tx_ms", SystemClock.elapsedRealtime() - pttStartMs);
+
             if (mPttSoundManager != null) {
                 mPttSoundManager.playPermitTone();
             }
@@ -848,50 +1019,60 @@ public class MumlaService extends HumlaService implements
         }
     }
 
-    /**
-     * Called when a user releases a talk key.
-     * Stops transmission and plays DMR release roger tone.
-     */
     @Override
     public void onTalkKeyUp() {
         Log.d(TAG, "onTalkKeyUp triggered");
-        mUiHandler.removeCallbacks(mTotRunnable);
-        if (isTalking()) {
-            setTalkingState(false);
+        boolean wasTalking = isTalking();
+        stopTalkingAndCleanup();
+        if (wasTalking) {
             if (mPttSoundManager != null) {
                 mPttSoundManager.playReleaseTone();
             }
             Log.i(TAG, "PTT released: Stopped transmitting and played release tone");
+        }
+    }
 
-            if (mBatteryMonitor != null) {
-                mBatteryMonitor.onTalkEnded();
+    /**
+     * Unified cleanup whenever PTT transmission ends (normal release, TOT timeout, floor yield, or disconnect).
+     */
+    private void stopTalkingAndCleanup() {
+        if (mUiHandler != null) {
+            mUiHandler.removeCallbacks(mTotRunnable);
+        }
+        if (mPttDebouncer != null) {
+            mPttDebouncer.clearPressedState();
+        }
+        if (mPttWatchdogHeld) {
+            mPttWatchdogHeld = false;
+            TelemetryStore.getInstance(this).stopMainLooperWatchdog();
+        }
+        boolean wasTalking = false;
+        try {
+            wasTalking = isTalking();
+            if (wasTalking) {
+                setTalkingState(false);
             }
+        } catch (Exception ignored) {
+        }
+        if (wasTalking && mBatteryMonitor != null) {
+            mBatteryMonitor.onTalkEnded();
         }
     }
 
     @Override
     public List<IChatMessage> getMessageLog() {
-        return Collections.unmodifiableList(mMessageLog);
+        synchronized (mMessageLogLock) {
+            return Collections.unmodifiableList(new ArrayList<>(mMessageLog));
+        }
     }
 
     @Override
     public void clearMessageLog() {
-        if (mMessageLog != null) {
+        synchronized (mMessageLogLock) {
             mMessageLog.clear();
         }
     }
 
-    /**
-     * Sets whether or not notifications should be suppressed.
-     *
-     * It's typically a good idea to do this when the main activity is foreground, so that the user
-     * is not bombarded with redundant alerts.
-     *
-     * <b>Chat notifications are NOT suppressed.</b> They may be if a chat indicator is added in the
-     * activity itself. For now, the user may disable chat notifications manually.
-     *
-     * @param suppressNotifications true if Mumla is to disable notifications.
-     */
     @Override
     public void setSuppressNotifications(boolean suppressNotifications) {
         mSuppressNotifications = suppressNotifications;
@@ -912,7 +1093,6 @@ public class MumlaService extends HumlaService implements
     @Override
     public Message sendUserTextMessage(int session, String message) {
         Message msg = super.sendUserTextMessage(session, message);
-
         appendMessageLog(new IChatMessage.TextMessage(msg));
         return msg;
     }
@@ -920,7 +1100,6 @@ public class MumlaService extends HumlaService implements
     @Override
     public Message sendChannelTextMessage(int channel, String message, boolean tree) {
         Message msg = super.sendChannelTextMessage(channel, message, tree);
-
         appendMessageLog(new IChatMessage.TextMessage(msg));
         return msg;
     }
@@ -979,126 +1158,6 @@ public class MumlaService extends HumlaService implements
         }
     }
 
-    private static int parseInterceptKeyCode(String line) {
-        int idx = line.indexOf("keycode=");
-        if (idx < 0) return -1;
-        int start = idx + 8;
-        int end = start;
-        while (end < line.length() && Character.isDigit(line.charAt(end))) {
-            end++;
-        }
-        if (end == start) return -1;
-        try {
-            return Integer.parseInt(line.substring(start, end));
-        } catch (NumberFormatException e) {
-            return -1;
-        }
-    }
-
-    private void startLogcatMonitor() {
-        mLogcatRunning = true;
-        mLogcatThread = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                while (mLogcatRunning) {
-                    Process proc = null;
-                    try {
-                        proc = Runtime.getRuntime().exec(new String[]{
-                            "logcat", "-b", "system", "-b", "main", "-T", "1", "-v", "raw", "-s", "WindowManager:D"
-                        });
-                        mLogcatProcess = proc;
-                        boolean sleepVolUpDown = false;
-                        long sleepVolUpDownMs = 0L;
-                        boolean sleepDpadDownActive = false;
-                        long sleepDpadDownMs = 0L;
-                        try (BufferedReader reader = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
-                            String line;
-                            while (mLogcatRunning && (line = reader.readLine()) != null) {
-                                if (line.contains("unipro.hotkey.ptt.down")) {
-                                    mUiHandler.post(mLogcatTalkDownRunnable);
-                                } else if (line.contains("unipro.hotkey.ptt.up")) {
-                                    mUiHandler.post(mLogcatTalkUpRunnable);
-                                } else if (line.contains("MSG_KEY_F4_LONG_PRESS_TIMEOUT")) {
-                                    mUiHandler.post(mLogcatPocketLockRunnable);
-                                } else if (PocketLockActivity.isLocked() && line.contains("unipro.hotkey.p3.down")) {
-                                    mUiHandler.post(mLogcatVolDownPressRunnable);
-                                } else if (line.contains("interactive=true")) {
-                                    sleepVolUpDown = false;
-                                    sleepDpadDownActive = false;
-                                } else if (PocketLockActivity.isLocked()
-                                        && line.contains("interceptKeyTq keycode=")
-                                        && line.contains("interactive=false")) {
-                                    int kc = parseInterceptKeyCode(line);
-                                    long now = SystemClock.elapsedRealtime();
-                                    if (kc == 24) {
-                                        if (!sleepVolUpDown || (now - sleepVolUpDownMs > 3000L)) {
-                                            sleepVolUpDown = true;
-                                            sleepVolUpDownMs = now;
-                                            mUiHandler.post(mLogcatVolUpDownRunnable);
-                                        } else {
-                                            sleepVolUpDown = false;
-                                            mUiHandler.post(mLogcatVolUpUpRunnable);
-                                        }
-                                    } else if (kc == 20) {
-                                        if (!sleepDpadDownActive || (now - sleepDpadDownMs > 1500L)) {
-                                            sleepDpadDownActive = true;
-                                            sleepDpadDownMs = now;
-                                            mUiHandler.post(mLogcatDpadDownPressRunnable);
-                                        } else {
-                                            sleepDpadDownActive = false;
-                                        }
-                                    } else if (kc > 0 && kc != 134 && kc != 25 && kc != 26) {
-                                        final int otherKey = kc;
-                                        mUiHandler.post(() -> PocketLockActivity.notifyHardwareOtherKeyPress(otherKey));
-                                    }
-                                }
-                            }
-                        }
-                    } catch (Exception e) {
-                        if (!mLogcatRunning) break;
-                        try {
-                            Thread.sleep(1000);
-                        } catch (InterruptedException ie) {
-                            break;
-                        }
-                    } finally {
-                        destroyProcessQuietly(proc);
-                        if (mLogcatProcess == proc) {
-                            mLogcatProcess = null;
-                        }
-                    }
-                }
-            }
-        }, "MumlaLogcatMonitor");
-        mLogcatThread.setPriority(Thread.MAX_PRIORITY);
-        mLogcatThread.start();
-    }
-
-    private static void destroyProcessQuietly(Process proc) {
-        if (proc == null) return;
-        try { proc.getInputStream().close(); } catch (Exception ignored) {}
-        try { proc.getErrorStream().close(); } catch (Exception ignored) {}
-        try { proc.getOutputStream().close(); } catch (Exception ignored) {}
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                proc.destroyForcibly();
-            } else {
-                proc.destroy();
-            }
-        } catch (Exception ignored) {}
-    }
-
-    private void stopLogcatMonitor() {
-        mLogcatRunning = false;
-        Process proc = mLogcatProcess;
-        mLogcatProcess = null;
-        destroyProcessQuietly(proc);
-        if (mLogcatThread != null) {
-            mLogcatThread.interrupt();
-            mLogcatThread = null;
-        }
-    }
-
     private void acquireToneWakeLock(long timeoutMs) {
         PowerManager.WakeLock wl = mToneWakeLock;
         if (wl != null) {
@@ -1129,7 +1188,7 @@ public class MumlaService extends HumlaService implements
         if (mBatteryMonitor != null) return;
         mBatteryMonitor = new BatteryMonitor(this, mUiHandler, new BatteryMonitor.Listener() {
             @Override
-            public void onBatteryStatusChanged(@androidx.annotation.NonNull BatteryMonitor.Snapshot snapshot) {
+            public void onBatteryStatusChanged(@NonNull BatteryMonitor.Snapshot snapshot) {
                 GpsBeaconManager.getInstance(MumlaService.this)
                         .updateBatteryStatus(snapshot.percent, snapshot.isCharging);
             }
@@ -1141,7 +1200,7 @@ public class MumlaService extends HumlaService implements
 
             @Override
             public void onAnnounceThreshold(int threshold, int audioResId,
-                                            @androidx.annotation.NonNull BatteryMonitor.Snapshot snapshot) {
+                                            @NonNull BatteryMonitor.Snapshot snapshot) {
                 playBatteryVoice(audioResId);
                 if (threshold <= 20) {
                     GpsBeaconManager.getInstance(MumlaService.this)

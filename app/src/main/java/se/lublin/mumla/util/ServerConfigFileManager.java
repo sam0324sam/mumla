@@ -5,6 +5,9 @@ import android.content.SharedPreferences;
 import android.os.Environment;
 import android.util.Log;
 
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -15,7 +18,13 @@ import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 import se.lublin.humla.Constants;
 import se.lublin.humla.model.Server;
@@ -24,15 +33,39 @@ import se.lublin.mumla.db.MumlaDatabase;
 
 /**
  * Manages file-based server configuration (/sdcard/mumla_config.json).
- * On startup, automatically reads the config file, replaces the internal server list
- * to match the file, sets the designated default server and default channel, and
- * exports a template file if none exists yet.
+ * Uses transactional Upsert/Diff synchronization so existing Server IDs (and therefore
+ * pinned channels, access tokens, local mutes, and local ignores) are preserved across
+ * configuration updates.
  */
 public final class ServerConfigFileManager {
     private static final String TAG = "ServerConfigFileMgr";
     public static final String CONFIG_FILE_NAME = "mumla_config.json";
     private static final String PREFS_SYNC = "mumla_config_file_sync";
     private static final String KEY_LAST_JSON_SNAPSHOT = "last_synced_json";
+
+    /**
+     * Pure-Java diff result between existing database servers and desired config servers.
+     */
+    public static final class ServerSyncPlan {
+        public final List<Server> toUpdate;
+        public final List<Server> toInsert;
+        public final List<Server> toDelete;
+        public final List<Server> unchanged;
+
+        ServerSyncPlan(List<Server> toUpdate,
+                       List<Server> toInsert,
+                       List<Server> toDelete,
+                       List<Server> unchanged) {
+            this.toUpdate = Collections.unmodifiableList(toUpdate);
+            this.toInsert = Collections.unmodifiableList(toInsert);
+            this.toDelete = Collections.unmodifiableList(toDelete);
+            this.unchanged = Collections.unmodifiableList(unchanged);
+        }
+
+        public boolean hasChanges() {
+            return !toUpdate.isEmpty() || !toInsert.isEmpty() || !toDelete.isEmpty();
+        }
+    }
 
     private ServerConfigFileManager() {}
 
@@ -66,6 +99,151 @@ public final class ServerConfigFileManager {
         } catch (Exception ignored) {}
 
         return files;
+    }
+
+    /**
+     * Pure-Java JSON parser for the {@code servers} array in mumla_config.json.
+     */
+    @NonNull
+    public static List<Server> parseServersJson(@Nullable JSONArray serversArray,
+                                                @Nullable String defaultUsername) {
+        List<Server> desiredServers = new ArrayList<>();
+        if (serversArray == null) {
+            return desiredServers;
+        }
+        String fallbackUser = defaultUsername != null ? defaultUsername : Settings.DEFAULT_DEFAULT_USERNAME;
+        for (int i = 0; i < serversArray.length(); i++) {
+            JSONObject item = serversArray.optJSONObject(i);
+            if (item == null) continue;
+            String host = item.optString("host", "").trim();
+            if (host.isEmpty()) continue;
+
+            String name = item.optString("name", host).trim();
+            if (name.isEmpty()) name = host;
+            int port = item.optInt("port", Constants.DEFAULT_PORT);
+            if (port <= 0) port = Constants.DEFAULT_PORT;
+            String username = item.optString("username", fallbackUser).trim();
+            if (username.isEmpty()) username = fallbackUser;
+            String password = item.optString("password", "");
+
+            desiredServers.add(new Server(-1, name, host, port, username, password));
+        }
+        return desiredServers;
+    }
+
+    /**
+     * Computes an Upsert/Diff sync plan that preserves existing {@link Server#getId()} values
+     * wherever possible (matching first by host+port+username, then fallback by host+port)
+     * so pinned channels, tokens, local mutes, and ignores are never wiped on config edits.
+     */
+    @NonNull
+    public static ServerSyncPlan computeSyncPlan(@Nullable List<Server> existing,
+                                                 @Nullable List<Server> desired) {
+        List<Server> existingList = existing != null ? existing : Collections.emptyList();
+        List<Server> desiredList = desired != null ? desired : Collections.emptyList();
+
+        List<Server> toUpdate = new ArrayList<>();
+        List<Server> toInsert = new ArrayList<>();
+        List<Server> unchanged = new ArrayList<>();
+        List<Server> toDelete = new ArrayList<>();
+
+        Map<String, List<Integer>> byFullKey = new HashMap<>();
+        Map<String, List<Integer>> byEndpointKey = new HashMap<>();
+        for (int i = 0; i < existingList.size(); i++) {
+            Server s = existingList.get(i);
+            if (s == null) continue;
+            String fullKey = fullMatchKey(s);
+            String epKey = endpointMatchKey(s);
+            List<Integer> fullBucket = byFullKey.get(fullKey);
+            if (fullBucket == null) {
+                fullBucket = new ArrayList<>();
+                byFullKey.put(fullKey, fullBucket);
+            }
+            fullBucket.add(i);
+            List<Integer> epBucket = byEndpointKey.get(epKey);
+            if (epBucket == null) {
+                epBucket = new ArrayList<>();
+                byEndpointKey.put(epKey, epBucket);
+            }
+            epBucket.add(i);
+        }
+
+        Set<Integer> matchedExistingIndices = new HashSet<>();
+        Integer[] desiredMatches = new Integer[desiredList.size()];
+
+        // Pass 1: exact (host, port, username) match
+        for (int i = 0; i < desiredList.size(); i++) {
+            Server d = desiredList.get(i);
+            if (d == null) continue;
+            Integer matchIdx = claimFirstUnmatched(byFullKey.get(fullMatchKey(d)), matchedExistingIndices);
+            if (matchIdx != null) {
+                desiredMatches[i] = matchIdx;
+            }
+        }
+
+        // Pass 2: fallback (host, port) match so renaming/editing username preserves Server ID
+        for (int i = 0; i < desiredList.size(); i++) {
+            if (desiredMatches[i] != null) continue;
+            Server d = desiredList.get(i);
+            if (d == null) continue;
+            Integer matchIdx = claimFirstUnmatched(byEndpointKey.get(endpointMatchKey(d)), matchedExistingIndices);
+            if (matchIdx != null) {
+                desiredMatches[i] = matchIdx;
+            }
+        }
+
+        for (int i = 0; i < desiredList.size(); i++) {
+            Server d = desiredList.get(i);
+            if (d == null) continue;
+            Integer matchIdx = desiredMatches[i];
+            if (matchIdx == null) {
+                toInsert.add(d);
+            } else {
+                Server old = existingList.get(matchIdx);
+                if (serverFieldsEqual(old, d)) {
+                    unchanged.add(old);
+                } else {
+                    Server updated = new Server(
+                            old.getId(),
+                            d.getName(),
+                            d.getHost(),
+                            normalizePort(d.getPort()),
+                            d.getUsername(),
+                            d.getPassword());
+                    toUpdate.add(updated);
+                }
+            }
+        }
+
+        for (int i = 0; i < existingList.size(); i++) {
+            Server old = existingList.get(i);
+            if (old != null && !matchedExistingIndices.contains(i)) {
+                toDelete.add(old);
+            }
+        }
+
+        return new ServerSyncPlan(toUpdate, toInsert, toDelete, unchanged);
+    }
+
+    /**
+     * Applies a computed {@link ServerSyncPlan} atomically inside a single database transaction.
+     */
+    public static boolean applySyncPlan(@NonNull MumlaDatabase database, @NonNull ServerSyncPlan plan) {
+        if (!plan.hasChanges()) {
+            return false;
+        }
+        database.runInTransaction(() -> {
+            for (Server s : plan.toUpdate) {
+                database.updateServer(s);
+            }
+            for (Server s : plan.toInsert) {
+                database.addServer(s);
+            }
+            for (Server s : plan.toDelete) {
+                database.removeServer(s);
+            }
+        });
+        return true;
     }
 
     /**
@@ -117,22 +295,7 @@ public final class ServerConfigFileManager {
             String defaultServerKey = root.optString("defaultServer", "").trim();
             int defaultChannelId = root.optInt("defaultChannelId", -1);
 
-            List<Server> desiredServers = new ArrayList<>();
-            for (int i = 0; i < serversArray.length(); i++) {
-                JSONObject item = serversArray.optJSONObject(i);
-                if (item == null) continue;
-                String host = item.optString("host", "").trim();
-                if (host.isEmpty()) continue;
-
-                String name = item.optString("name", host).trim();
-                int port = item.optInt("port", Constants.DEFAULT_PORT);
-                if (port <= 0) port = Constants.DEFAULT_PORT;
-                String username = item.optString("username", settings.getDefaultUsername()).trim();
-                String password = item.optString("password", "");
-
-                desiredServers.add(new Server(-1, name, host, port, username, password));
-            }
-
+            List<Server> desiredServers = parseServersJson(serversArray, settings.getDefaultUsername());
             if (desiredServers.isEmpty()) {
                 return false;
             }
@@ -142,20 +305,16 @@ public final class ServerConfigFileManager {
             String lastSnapshot = syncPrefs.getString(KEY_LAST_JSON_SNAPSHOT, "");
 
             List<Server> existingServers = database.getServers();
-            boolean dbMatches = existingServers != null && serversMatch(existingServers, desiredServers);
-            boolean configChanged = !normalizedSnapshot.equals(lastSnapshot) || !dbMatches;
+            ServerSyncPlan plan = computeSyncPlan(existingServers, desiredServers);
+            boolean configChanged = !normalizedSnapshot.equals(lastSnapshot) || plan.hasChanges();
 
-            if (configChanged) {
-                // Replace all servers in database with config file servers
-                if (existingServers != null) {
-                    for (Server old : existingServers) {
-                        database.removeServer(old);
-                    }
-                }
-                for (Server s : desiredServers) {
-                    database.addServer(s);
-                }
-                Log.i(TAG, "Synced " + desiredServers.size() + " servers from " + activeFile.getAbsolutePath());
+            if (plan.hasChanges()) {
+                applySyncPlan(database, plan);
+                Log.i(TAG, "Upsert-synced servers from " + activeFile.getAbsolutePath()
+                        + " (updated=" + plan.toUpdate.size()
+                        + ", inserted=" + plan.toInsert.size()
+                        + ", deleted=" + plan.toDelete.size()
+                        + ", unchanged=" + plan.unchanged.size() + ")");
             }
 
             // Resolve defaultServer and store its ID in Settings.setLastServer
@@ -170,6 +329,10 @@ public final class ServerConfigFileManager {
                             break;
                         }
                     }
+                }
+
+                if (target.getUsername() != null && !target.getUsername().trim().isEmpty()) {
+                    RemoteLogUploader.cacheUsername(context, target.getUsername());
                 }
 
                 if (configChanged || settings.getLastServer() == -1) {
@@ -202,22 +365,39 @@ public final class ServerConfigFileManager {
         }
     }
 
-    private static boolean serversMatch(List<Server> a, List<Server> b) {
-        if (a.size() != b.size()) return false;
-        for (int i = 0; i < a.size(); i++) {
-            Server s1 = a.get(i);
-            Server s2 = b.get(i);
-            int p1 = s1.getPort() > 0 ? s1.getPort() : Constants.DEFAULT_PORT;
-            int p2 = s2.getPort() > 0 ? s2.getPort() : Constants.DEFAULT_PORT;
-            if (!safeEq(s1.getName(), s2.getName())
-                    || !safeEq(s1.getHost(), s2.getHost())
-                    || p1 != p2
-                    || !safeEq(s1.getUsername(), s2.getUsername())
-                    || !safeEq(s1.getPassword(), s2.getPassword())) {
-                return false;
+    @Nullable
+    private static Integer claimFirstUnmatched(@Nullable List<Integer> candidates,
+                                               @NonNull Set<Integer> claimed) {
+        if (candidates == null) return null;
+        for (Integer idx : candidates) {
+            if (!claimed.contains(idx)) {
+                claimed.add(idx);
+                return idx;
             }
         }
-        return true;
+        return null;
+    }
+
+    private static int normalizePort(int port) {
+        return port > 0 ? port : Constants.DEFAULT_PORT;
+    }
+
+    private static String endpointMatchKey(@NonNull Server s) {
+        String host = s.getHost() != null ? s.getHost().trim().toLowerCase(Locale.US) : "";
+        return host + ":" + normalizePort(s.getPort());
+    }
+
+    private static String fullMatchKey(@NonNull Server s) {
+        String user = s.getUsername() != null ? s.getUsername().trim() : "";
+        return endpointMatchKey(s) + "|" + user;
+    }
+
+    private static boolean serverFieldsEqual(@NonNull Server s1, @NonNull Server s2) {
+        return safeEq(s1.getName(), s2.getName())
+                && safeEq(s1.getHost(), s2.getHost())
+                && normalizePort(s1.getPort()) == normalizePort(s2.getPort())
+                && safeEq(s1.getUsername(), s2.getUsername())
+                && safeEq(s1.getPassword(), s2.getPassword());
     }
 
     private static boolean safeEq(String s1, String s2) {
@@ -254,7 +434,7 @@ public final class ServerConfigFileManager {
                 JSONObject obj = new JSONObject();
                 obj.put("name", s.getName() != null ? s.getName() : s.getHost());
                 obj.put("host", s.getHost());
-                obj.put("port", s.getPort() > 0 ? s.getPort() : Constants.DEFAULT_PORT);
+                obj.put("port", normalizePort(s.getPort()));
                 obj.put("username", s.getUsername() != null ? s.getUsername() : settings.getDefaultUsername());
                 obj.put("password", s.getPassword() != null ? s.getPassword() : "");
                 arr.put(obj);
@@ -267,6 +447,7 @@ public final class ServerConfigFileManager {
                 try {
                     File parent = target.getParentFile();
                     if (parent != null && !parent.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
                         parent.mkdirs();
                     }
                     try (FileOutputStream fos = new FileOutputStream(target, false)) {

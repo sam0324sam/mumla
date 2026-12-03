@@ -24,6 +24,8 @@ import android.util.Log;
 
 import se.lublin.humla.IHumlaSession;
 import se.lublin.mumla.service.IMumlaService;
+import se.lublin.mumla.service.MumlaService;
+import se.lublin.mumla.service.PttEventDebouncer;
 
 public class TalkBroadcastReceiver extends BroadcastReceiver {
     private static final String TAG = "TalkBroadcastReceiver";
@@ -50,30 +52,46 @@ public class TalkBroadcastReceiver extends BroadcastReceiver {
         Log.d(TAG, "Received talk action: " + action);
 
         if (BROADCAST_PTT_DOWN.equals(action) || "android.intent.action.PTT.down".equals(action)) {
-            mService.onTalkKeyDown();
+            dispatchDown();
         } else if (BROADCAST_PTT_UP.equals(action) || "android.intent.action.PTT.up".equals(action)) {
-            mService.onTalkKeyUp();
+            dispatchUp();
         } else if (BROADCAST_TALK.equals(action)) {
             String status = intent.getStringExtra(EXTRA_TALK_STATUS);
             if (status == null) status = TALK_STATUS_TOGGLE;
             if (TALK_STATUS_ON.equals(status)) {
-                mService.onTalkKeyDown();
+                dispatchDown();
             } else if (TALK_STATUS_OFF.equals(status)) {
-                mService.onTalkKeyUp();
+                dispatchUp();
             } else if (TALK_STATUS_TOGGLE.equals(status)) {
                 if (mService.isConnected()) {
                     try {
                         IHumlaSession session = mService.HumlaSession();
                         if (session != null && session.isTalking()) {
-                            mService.onTalkKeyUp();
+                            dispatchUp();
                         } else {
-                            mService.onTalkKeyDown();
+                            dispatchDown();
                         }
                     } catch (Exception e) {
                         Log.w(TAG, "Error toggling talk state", e);
                     }
                 }
             }
+        }
+    }
+
+    private void dispatchDown() {
+        if (mService instanceof MumlaService) {
+            ((MumlaService) mService).onPttDownFromSource(PttEventDebouncer.Source.BROADCAST);
+        } else {
+            mService.onTalkKeyDown();
+        }
+    }
+
+    private void dispatchUp() {
+        if (mService instanceof MumlaService) {
+            ((MumlaService) mService).onPttUpFromSource(PttEventDebouncer.Source.BROADCAST);
+        } else {
+            mService.onTalkKeyUp();
         }
     }
 }

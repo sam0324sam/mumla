@@ -19,8 +19,10 @@ package se.lublin.mumla.service;
 
 import static android.app.PendingIntent.FLAG_CANCEL_CURRENT;
 import static android.app.PendingIntent.FLAG_IMMUTABLE;
-import static android.content.Context.RECEIVER_NOT_EXPORTED;
 
+import android.Manifest;
+import android.annotation.SuppressLint;
+import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -28,35 +30,38 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.os.Build;
 
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
+import androidx.core.content.ContextCompat;
 
 import se.lublin.mumla.R;
 
 /**
- * A notification indicating auto-reconnect is in progress, or if auto-reconnect is disabled,
- * a prompt to reconnect with the error message.
- * Created by andrew on 17/01/15.
+ * A notification indicating disconnection / prompt to reconnect with the error message.
+ * Uses {@link NotificationIds#RECONNECT} to avoid colliding with chat notifications.
  */
 public class MumlaReconnectNotification {
-    private static final int NOTIFICATION_ID = 2;
     private static final String BROADCAST_DISMISS = "b_dismiss";
     private static final String BROADCAST_RECONNECT = "b_reconnect";
     private static final String BROADCAST_CANCEL_RECONNECT = "b_cancel_reconnect";
 
-    private Context mContext;
-    private OnActionListener mListener;
+    private final Context mContext;
+    private final OnActionListener mListener;
+    private boolean mReceiverRegistered = false;
 
-    private BroadcastReceiver mNotificationReceiver = new BroadcastReceiver() {
+    private final BroadcastReceiver mNotificationReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (BROADCAST_DISMISS.equals(intent.getAction())) {
+            if (intent == null || intent.getAction() == null) return;
+            String action = intent.getAction();
+            if (BROADCAST_DISMISS.equals(action)) {
                 mListener.onReconnectNotificationDismissed();
-            } else if (BROADCAST_RECONNECT.equals(intent.getAction())) {
+            } else if (BROADCAST_RECONNECT.equals(action)) {
                 mListener.reconnect();
-            } else if (BROADCAST_CANCEL_RECONNECT.equals(intent.getAction())) {
+            } else if (BROADCAST_CANCEL_RECONNECT.equals(action)) {
                 mListener.cancelReconnect();
             }
         }
@@ -76,31 +81,31 @@ public class MumlaReconnectNotification {
         mListener = listener;
     }
 
-    public void show(String error, boolean autoReconnect) {
-        IntentFilter filter = new IntentFilter();
-        filter.addAction(BROADCAST_DISMISS);
-        filter.addAction(BROADCAST_RECONNECT);
-        filter.addAction(BROADCAST_CANCEL_RECONNECT);
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                mContext.registerReceiver(mNotificationReceiver, filter, RECEIVER_NOT_EXPORTED);
-            } else {
-                mContext.registerReceiver(mNotificationReceiver, filter);
+    public synchronized void show(String error, boolean autoReconnect) {
+        if (!mReceiverRegistered) {
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(BROADCAST_DISMISS);
+            filter.addAction(BROADCAST_RECONNECT);
+            filter.addAction(BROADCAST_CANCEL_RECONNECT);
+            try {
+                ContextCompat.registerReceiver(mContext, mNotificationReceiver, filter,
+                        ContextCompat.RECEIVER_NOT_EXPORTED);
+                mReceiverRegistered = true;
+            } catch (IllegalArgumentException ignored) {
+                mReceiverRegistered = true;
             }
-        } catch (IllegalArgumentException e) {
-            // Thrown if receiver is already registered.
-            e.printStackTrace();
         }
 
         String channelId = "";
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             channelId = "reconnecting_channel";
-            // TODO this is not used
             String channelName = "Reconnecting";
             NotificationChannel chan = new NotificationChannel(channelId, channelName,
                     NotificationManager.IMPORTANCE_DEFAULT);
             NotificationManager manager = mContext.getSystemService(NotificationManager.class);
-            manager.createNotificationChannel(chan);
+            if (manager != null) {
+                manager.createNotificationChannel(chan);
+            }
         }
         NotificationCompat.Builder builder =
                 new NotificationCompat.Builder(mContext, channelId);
@@ -113,42 +118,57 @@ public class MumlaReconnectNotification {
 
         Intent dismissIntent = new Intent(BROADCAST_DISMISS);
         dismissIntent.setPackage(mContext.getPackageName());
-        builder.setDeleteIntent(PendingIntent.getBroadcast(mContext, 2,
+        builder.setDeleteIntent(PendingIntent.getBroadcast(mContext, 20,
                 dismissIntent, FLAG_CANCEL_CURRENT | FLAG_IMMUTABLE));
 
         if (autoReconnect) {
             Intent cancelIntent = new Intent(BROADCAST_CANCEL_RECONNECT);
             cancelIntent.setPackage(mContext.getPackageName());
             builder.addAction(R.drawable.ic_action_delete_dark,
-                    mContext.getString(R.string.cancel_reconnect), PendingIntent.getBroadcast(mContext, 2,
+                    mContext.getString(R.string.cancel_reconnect), PendingIntent.getBroadcast(mContext, 21,
                             cancelIntent, FLAG_CANCEL_CURRENT | FLAG_IMMUTABLE));
             builder.setOngoing(true);
         } else {
             Intent reconnectIntent = new Intent(BROADCAST_RECONNECT);
             reconnectIntent.setPackage(mContext.getPackageName());
             builder.addAction(R.drawable.ic_action_move,
-                    mContext.getString(R.string.reconnect), PendingIntent.getBroadcast(mContext, 2,
+                    mContext.getString(R.string.reconnect), PendingIntent.getBroadcast(mContext, 22,
                             reconnectIntent, FLAG_CANCEL_CURRENT | FLAG_IMMUTABLE));
         }
 
-        NotificationManagerCompat nmc = NotificationManagerCompat.from(mContext);
-        nmc.notify(NOTIFICATION_ID, builder.build());
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && ContextCompat.checkSelfPermission(mContext, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        notifyCompat(builder.build());
     }
 
-    public void hide() {
+    @SuppressLint("MissingPermission")
+    private void notifyCompat(Notification notification) {
         try {
-            mContext.unregisterReceiver(mNotificationReceiver);
-        } catch (IllegalArgumentException e) {
-            // Thrown if receiver is not registered.
-            e.printStackTrace();
+            NotificationManagerCompat nmc = NotificationManagerCompat.from(mContext);
+            nmc.notify(NotificationIds.RECONNECT, notification);
+        } catch (SecurityException ignored) {
+            // POST_NOTIFICATIONS not granted on Android 13+
+        }
+    }
+
+    public synchronized void hide() {
+        if (mReceiverRegistered) {
+            try {
+                mContext.unregisterReceiver(mNotificationReceiver);
+            } catch (IllegalArgumentException ignored) {
+            }
+            mReceiverRegistered = false;
         }
         NotificationManagerCompat nmc = NotificationManagerCompat.from(mContext);
-        nmc.cancel(NOTIFICATION_ID);
+        nmc.cancel(NotificationIds.RECONNECT);
     }
 
     public interface OnActionListener {
-        public void onReconnectNotificationDismissed();
-        public void reconnect();
-        public void cancelReconnect();
+        void onReconnectNotificationDismissed();
+        void reconnect();
+        void cancelReconnect();
     }
 }

@@ -29,7 +29,6 @@ import se.lublin.mumla.service.IMumlaService;
 
 /**
  * Fragment class intended to make binding the Humla service to fragments easier.
- * Created by andrew on 04/08/13.
  */
 public abstract class HumlaServiceFragment extends Fragment {
 
@@ -37,6 +36,8 @@ public abstract class HumlaServiceFragment extends Fragment {
 
     /** State boolean to make sure we don't double initialize a fragment once a service has been bound. */
     private boolean mBound;
+    /** Cached observer instance so unregisterObserver always matches registerObserver. */
+    private IHumlaObserver mRegisteredObserver;
 
     @Override
     public void onAttach(Activity activity) {
@@ -52,53 +53,62 @@ public abstract class HumlaServiceFragment extends Fragment {
     @Override
     public void onActivityCreated(@Nullable Bundle savedInstanceState) {
         super.onActivityCreated(savedInstanceState);
-        mServiceProvider.addServiceFragment(this);
-        if(mServiceProvider.getService() != null && !mBound)
-            onServiceAttached(mServiceProvider.getService());
+        if (mServiceProvider != null) {
+            mServiceProvider.addServiceFragment(this);
+            if (mServiceProvider.getService() != null && !mBound) {
+                onServiceAttached(mServiceProvider.getService());
+            }
+        }
     }
 
     @Override
     public void onDestroy() {
-        mServiceProvider.removeServiceFragment(this);
-        if(mServiceProvider.getService() != null && mBound)
-            onServiceDetached(mServiceProvider.getService());
+        if (mServiceProvider != null) {
+            mServiceProvider.removeServiceFragment(this);
+            if (mServiceProvider.getService() != null && mBound) {
+                onServiceDetached(mServiceProvider.getService());
+            }
+        }
         super.onDestroy();
     }
 
-    /** The definitive place where data from the service will be used to initialize the fragment. Only called once per bind, whether the fragment loads first or the service. */
     public void onServiceBound(IHumlaService service) { }
 
     public void onServiceUnbound() { }
 
-    /** If implemented, will register the returned observer to the service upon binding. */
     public IHumlaObserver getServiceObserver() {
         return null;
     }
 
     private void onServiceAttached(IHumlaService service) {
+        if (service == null) return;
         mBound = true;
-        if(getServiceObserver() != null)
-            service.registerObserver(getServiceObserver());
-
+        mRegisteredObserver = getServiceObserver();
+        if (mRegisteredObserver != null) {
+            service.registerObserver(mRegisteredObserver);
+        }
         onServiceBound(service);
     }
 
     private void onServiceDetached(IHumlaService service) {
         mBound = false;
-        if(getServiceObserver() != null)
-            service.unregisterObserver(getServiceObserver());
-
+        if (service != null && mRegisteredObserver != null) {
+            service.unregisterObserver(mRegisteredObserver);
+        }
+        mRegisteredObserver = null;
         onServiceUnbound();
     }
 
     public void setServiceBound(boolean bound) {
-        if(bound && !mBound)
+        if (mServiceProvider == null) return;
+        if (bound && !mBound) {
             onServiceAttached(mServiceProvider.getService());
-        else if(mBound && !bound)
+        } else if (mBound && !bound) {
             onServiceDetached(mServiceProvider.getService());
+        }
     }
 
     public IMumlaService getService() {
-        return mServiceProvider.getService();
+        return mServiceProvider != null ? mServiceProvider.getService() : null;
     }
 }

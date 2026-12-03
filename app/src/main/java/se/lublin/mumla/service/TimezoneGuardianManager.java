@@ -9,12 +9,15 @@ import android.content.IntentFilter;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkInfo;
 import android.net.NetworkRequest;
 import android.os.Build;
 import android.os.Handler;
-import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
+
+import androidx.core.content.ContextCompat;
 
 import org.json.JSONObject;
 
@@ -29,43 +32,41 @@ import java.util.Date;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.TimeZone;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import se.lublin.mumla.Settings;
+import se.lublin.mumla.util.AppExecutors;
 
 /**
  * Timezone Guardian for dedicated walkie-talkie devices.
  * Prevents system clock from drifting or resetting to GMT+0 when running over Wi-Fi without SIM/NITZ.
- * 
- * Features:
- * 1. Automatically resolves local timezone based on network IP upon connection, startup, and every hour.
- * 2. Provides toggle for Auto Timezone (IP-based) vs. Forced/Manual Timezone override.
- * 3. Enforces the selected manual timezone hourly when auto is disabled or network is offline.
- * 4. Applies timezone directly to Qualcomm system properties and Android AlarmManager.
+ *
+ * Security & Reliability:
+ * - {@link #ACTION_SYNC_TIMEZONE} is registered {@code RECEIVER_NOT_EXPORTED} with package-scoped PendingIntent.
+ * - Prefers HTTPS endpoints (avoiding Android 9+ cleartext traffic failures), with Android 8.1 fallback.
+ * - Guards {@code setprop} with a 3-second timeout so a hung subprocess cannot stall background workers.
+ * - Uses single AlarmManager hourly schedule + short WakeLock during sync.
  */
 public class TimezoneGuardianManager {
     private static final String TAG = "TimezoneGuardian";
     public static final String ACTION_SYNC_TIMEZONE = "se.lublin.mumla.action.TIMEZONE_SYNC";
+    private static final long SETPROP_TIMEOUT_MS = 3_000L;
+    private static final long SYNC_WAKELOCK_TIMEOUT_MS = 15_000L;
 
     private static volatile TimezoneGuardianManager sInstance;
 
     private final Context mContext;
     private final Settings mSettings;
     private final Handler mMainHandler;
-    private final ScheduledExecutorService mExecutor;
     private final AtomicBoolean mIsSyncing = new AtomicBoolean(false);
     private final Set<String> mValidTimezones = new HashSet<>();
 
     private ConnectivityManager.NetworkCallback mNetworkCallback;
     private BroadcastReceiver mSyncBroadcastReceiver;
-    private ScheduledFuture<?> mPeriodicFuture;
     private boolean mStarted = false;
     private volatile long mLastSyncTimestamp = 0;
-    private final Runnable mSyncRunnable = this::syncNow;
+    private final Runnable mSyncRunnable = () -> syncNow(true);
 
     public static TimezoneGuardianManager getInstance(Context context) {
         if (sInstance == null) {
@@ -81,20 +82,10 @@ public class TimezoneGuardianManager {
     private TimezoneGuardianManager(Context context) {
         mContext = context;
         mSettings = Settings.getInstance(context);
-        mMainHandler = new Handler(Looper.getMainLooper());
-        mExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "TimezoneGuardianWorker");
-            t.setDaemon(true);
-            return t;
-        });
-
-        // Cache valid Olson timezone IDs
+        mMainHandler = AppExecutors.mainHandler();
         mValidTimezones.addAll(Arrays.asList(TimeZone.getAvailableIDs()));
     }
 
-    /**
-     * Start the guardian: setup hourly alarms, network callbacks, and run immediate sync.
-     */
     public synchronized void start() {
         if (mStarted) {
             return;
@@ -102,36 +93,36 @@ public class TimezoneGuardianManager {
         mStarted = true;
         Log.i(TAG, "Starting TimezoneGuardianManager...");
 
-        // 1. Register broadcast receiver for hourly AlarmManager wakeup (and manual testing)
+        // 1. Register internal-only broadcast receiver for hourly AlarmManager wakeup
         mSyncBroadcastReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
                 if (intent != null && ACTION_SYNC_TIMEZONE.equals(intent.getAction())) {
+                    boolean force = false;
                     if (intent.hasExtra("auto_timezone")) {
                         boolean auto = intent.getBooleanExtra("auto_timezone", true);
                         mSettings.setAutoTimezoneEnabled(auto);
+                        force = true;
                         Log.i(TAG, "Updated auto_timezone setting via broadcast: " + auto);
                     }
                     if (intent.hasExtra("manual_timezone")) {
                         String manual = intent.getStringExtra("manual_timezone");
                         if (manual != null && isValidTimezone(manual)) {
                             mSettings.setManualTimezone(manual);
+                            force = true;
                             Log.i(TAG, "Updated manual_timezone setting via broadcast: " + manual);
                         }
                     }
-                    Log.i(TAG, "Received sync broadcast, triggering sync");
-                    syncNow(true);
+                    Log.i(TAG, "Received sync broadcast, triggering sync (force=" + force + ")");
+                    syncNow(force);
                 }
             }
         };
         IntentFilter filter = new IntentFilter(ACTION_SYNC_TIMEZONE);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            mContext.registerReceiver(mSyncBroadcastReceiver, filter, Context.RECEIVER_EXPORTED);
-        } else {
-            mContext.registerReceiver(mSyncBroadcastReceiver, filter);
-        }
+        ContextCompat.registerReceiver(mContext, mSyncBroadcastReceiver, filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED);
 
-        // 2. Schedule recurring AlarmManager (every 1 hour) for deep sleep survival
+        // 2. Schedule single recurring AlarmManager (every 1 hour) for deep sleep survival
         scheduleHourlyAlarm();
 
         // 3. Register NetworkCallback for connectivity state changes (e.g. Wi-Fi connected)
@@ -145,7 +136,7 @@ public class TimezoneGuardianManager {
                     @Override
                     public void onAvailable(Network network) {
                         Log.i(TAG, "Network became available, scheduling timezone sync...");
-                        triggerSyncDelayed(3000); // 3-second delay to ensure DNS/DHCP is stable
+                        triggerSyncDelayed(3000);
                     }
                 };
                 cm.registerNetworkCallback(request, mNetworkCallback);
@@ -154,19 +145,10 @@ public class TimezoneGuardianManager {
             Log.w(TAG, "Failed to register NetworkCallback", e);
         }
 
-        // 4. Also schedule executor fixed delay as in-process fallback (properly tracked for stop())
-        if (mPeriodicFuture != null) {
-            mPeriodicFuture.cancel(false);
-        }
-        mPeriodicFuture = mExecutor.scheduleWithFixedDelay(() -> syncNow(false), 1, 1, TimeUnit.HOURS);
-
-        // 5. Initial sync
+        // 4. Initial sync
         triggerSyncDelayed(1500);
     }
 
-    /**
-     * Stop the guardian and clean up resources.
-     */
     public synchronized void stop() {
         if (!mStarted) {
             return;
@@ -175,10 +157,6 @@ public class TimezoneGuardianManager {
         Log.i(TAG, "Stopping TimezoneGuardianManager...");
 
         mMainHandler.removeCallbacks(mSyncRunnable);
-        if (mPeriodicFuture != null) {
-            mPeriodicFuture.cancel(false);
-            mPeriodicFuture = null;
-        }
 
         if (mSyncBroadcastReceiver != null) {
             try {
@@ -200,27 +178,27 @@ public class TimezoneGuardianManager {
         cancelHourlyAlarm();
     }
 
-    /**
-     * Trigger a sync after a brief delay (properly debounced via stable Runnable reference).
-     */
     public void triggerSyncDelayed(long delayMs) {
         mMainHandler.removeCallbacks(mSyncRunnable);
         mMainHandler.postDelayed(mSyncRunnable, delayMs);
     }
 
-    /**
-     * Run timezone synchronization immediately on a background thread.
-     */
     public void syncNow() {
         syncNow(true);
     }
 
+    /**
+     * Synchronous entry point intended for background callers such as {@link BootReceiver} {@code goAsync()}.
+     */
+    public void syncNowBlocking() {
+        performSync(true);
+    }
+
     private void syncNow(boolean force) {
-        mExecutor.execute(() -> performSync(force));
+        AppExecutors.io().execute(() -> performSync(force));
     }
 
     private void performSync(boolean force) {
-        // Avoid duplicate HTTP lookups when both AlarmManager and ScheduledExecutor fire near the same hour
         long nowElapsed = SystemClock.elapsedRealtime();
         if (!force && mLastSyncTimestamp > 0 && (nowElapsed - mLastSyncTimestamp < 50 * 60 * 1000L)) {
             Log.d(TAG, "Skipping redundant periodic timezone sync (synced recently).");
@@ -232,15 +210,23 @@ public class TimezoneGuardianManager {
             return;
         }
 
+        PowerManager.WakeLock wakeLock = null;
         try {
+            try {
+                PowerManager pm = (PowerManager) mContext.getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Mumla:TimezoneSync");
+                    wakeLock.setReferenceCounted(false);
+                    wakeLock.acquire(SYNC_WAKELOCK_TIMEOUT_MS);
+                }
+            } catch (Exception ignored) {}
+
             boolean autoEnabled = mSettings.isAutoTimezoneEnabled();
             String manualTz = mSettings.getManualTimezone();
             Log.i(TAG, "performSync: autoEnabled=" + autoEnabled + ", manualTz=" + manualTz);
 
-            String targetTz = null;
-
+            String targetTz;
             if (autoEnabled) {
-                // Try resolving via IP
                 if (isNetworkConnected()) {
                     targetTz = fetchTimezoneFromIp();
                     if (targetTz != null && isValidTimezone(targetTz)) {
@@ -267,17 +253,36 @@ public class TimezoneGuardianManager {
         } catch (Exception e) {
             Log.e(TAG, "Error during timezone sync", e);
         } finally {
+            if (wakeLock != null) {
+                try {
+                    if (wakeLock.isHeld()) {
+                        wakeLock.release();
+                    }
+                } catch (Exception ignored) {}
+            }
             mIsSyncing.set(false);
         }
     }
 
     /**
-     * Query IP timezone with fallback service.
+     * Queries IP timezone preferring HTTPS endpoints (compatible with Android 9+ cleartext policy)
+     * with an Android 8.1-compatible fallback when HTTPS endpoints are unreachable.
      */
     private String fetchTimezoneFromIp() {
-        // Attempt 1: ip-api.com
-        String tz = queryHttpTimezone("http://ip-api.com/json/?fields=status,timezone", json -> {
-            if ("success".equalsIgnoreCase(json.optString("status"))) {
+        // Attempt 1: HTTPS worldtimeapi.org
+        String tz = queryHttpTimezone("https://worldtimeapi.org/api/ip",
+                json -> json.optString("timezone", null));
+        if (tz != null && !tz.isEmpty()) {
+            return tz;
+        }
+
+        // Attempt 2: HTTPS ipwho.is
+        tz = queryHttpTimezone("https://ipwho.is/?fields=success,timezone", json -> {
+            if (json.optBoolean("success", false)) {
+                JSONObject tzObj = json.optJSONObject("timezone");
+                if (tzObj != null) {
+                    return tzObj.optString("id", null);
+                }
                 return json.optString("timezone", null);
             }
             return null;
@@ -286,8 +291,15 @@ public class TimezoneGuardianManager {
             return tz;
         }
 
-        // Attempt 2: worldtimeapi.org
-        tz = queryHttpTimezone("https://worldtimeapi.org/api/ip", json -> json.optString("timezone", null));
+        // Attempt 3: Cleartext fallback ONLY on Android 8.1 (API < 28) devices where HTTPS root CAs may be older
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            tz = queryHttpTimezone("http://ip-api.com/json/?fields=status,timezone", json -> {
+                if ("success".equalsIgnoreCase(json.optString("status"))) {
+                    return json.optString("timezone", null);
+                }
+                return null;
+            });
+        }
         return tz;
     }
 
@@ -331,9 +343,6 @@ public class TimezoneGuardianManager {
         return null;
     }
 
-    /**
-     * Applies the timezone to Android AlarmManager and system property persist.sys.timezone.
-     */
     public void applySystemTimezone(String tzId) {
         String currentProp = getSystemProperty("persist.sys.timezone", "");
         String currentDefault = TimeZone.getDefault().getID();
@@ -368,15 +377,9 @@ public class TimezoneGuardianManager {
             Log.w(TAG, "SystemProperties.set failed: " + e.getMessage());
         }
 
-        // 3. Fallback to process exec "setprop persist.sys.timezone"
+        // 3. Fallback to process exec "setprop persist.sys.timezone" with 3s timeout
         if (!propSet || !tzId.equals(getSystemProperty("persist.sys.timezone", ""))) {
-            try {
-                Process p = Runtime.getRuntime().exec(new String[]{"setprop", "persist.sys.timezone", tzId});
-                p.waitFor();
-                Log.i(TAG, "Executed setprop persist.sys.timezone " + tzId);
-            } catch (Exception e) {
-                Log.e(TAG, "Process exec setprop failed", e);
-            }
+            execSetpropWithTimeout(tzId);
         }
 
         // 4. Update JVM default timezone
@@ -385,6 +388,48 @@ public class TimezoneGuardianManager {
         } catch (Exception ignored) {}
 
         Log.i(TAG, "Timezone Guardian: Applied " + tzId + ". Local time is now: " + new Date());
+    }
+
+    private void execSetpropWithTimeout(String tzId) {
+        Process p = null;
+        try {
+            p = new ProcessBuilder("setprop", "persist.sys.timezone", tzId)
+                    .redirectErrorStream(true)
+                    .start();
+            boolean finished;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                finished = p.waitFor(SETPROP_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            } else {
+                long deadline = SystemClock.elapsedRealtime() + SETPROP_TIMEOUT_MS;
+                finished = false;
+                while (SystemClock.elapsedRealtime() < deadline) {
+                    try {
+                        p.exitValue();
+                        finished = true;
+                        break;
+                    } catch (IllegalThreadStateException stillRunning) {
+                        Thread.sleep(50L);
+                    }
+                }
+            }
+            if (!finished) {
+                Log.w(TAG, "setprop timed out after " + SETPROP_TIMEOUT_MS + "ms; destroying process.");
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    p.destroyForcibly();
+                } else {
+                    p.destroy();
+                }
+            } else {
+                Log.i(TAG, "Executed setprop persist.sys.timezone " + tzId);
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Process exec setprop failed", e);
+        } finally {
+            if (p != null) {
+                try { p.getInputStream().close(); } catch (Exception ignored) {}
+                try { p.getOutputStream().close(); } catch (Exception ignored) {}
+            }
+        }
     }
 
     private boolean isValidTimezone(String tzId) {
@@ -406,7 +451,7 @@ public class TimezoneGuardianManager {
                                 capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
                     }
                 } else {
-                    android.net.NetworkInfo info = cm.getActiveNetworkInfo();
+                    NetworkInfo info = cm.getActiveNetworkInfo();
                     return info != null && info.isConnected();
                 }
             }
@@ -430,6 +475,7 @@ public class TimezoneGuardianManager {
             AlarmManager am = (AlarmManager) mContext.getSystemService(Context.ALARM_SERVICE);
             if (am != null) {
                 Intent intent = new Intent(ACTION_SYNC_TIMEZONE);
+                intent.setPackage(mContext.getPackageName());
                 PendingIntent pi = PendingIntent.getBroadcast(
                         mContext,
                         1001,
@@ -456,6 +502,7 @@ public class TimezoneGuardianManager {
             AlarmManager am = (AlarmManager) mContext.getSystemService(Context.ALARM_SERVICE);
             if (am != null) {
                 Intent intent = new Intent(ACTION_SYNC_TIMEZONE);
+                intent.setPackage(mContext.getPackageName());
                 PendingIntent pi = PendingIntent.getBroadcast(
                         mContext,
                         1001,

@@ -20,16 +20,20 @@ package se.lublin.mumla.service;
 import static android.app.PendingIntent.FLAG_CANCEL_CURRENT;
 import static android.app.PendingIntent.FLAG_IMMUTABLE;
 
+import android.Manifest;
+import android.annotation.SuppressLint;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.os.Build;
 
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
+import androidx.core.content.ContextCompat;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -41,13 +45,10 @@ import se.lublin.mumla.app.MumlaActivity;
 
 /**
  * A notification indicating that new messages have been received.
- * Intended to augment the existing {@link MumlaConnectionNotification} by providing a higher
- * priority heads-up display on Android 5.0+ devices, as well as vibration.
- * Created by andrew on 25/03/16.
  */
 public class MumlaMessageNotification {
-    private static final int NOTIFICATION_ID = 2;
-    private static final long VIBRATION_PATTERN[] = { 0, 100 };
+    private static final int MAX_UNREAD_MESSAGES = 20;
+    private static final long[] VIBRATION_PATTERN = { 0, 100 };
 
     private final Context mContext;
     private final List<IMessage> mUnreadMessages;
@@ -57,16 +58,16 @@ public class MumlaMessageNotification {
         mUnreadMessages = new ArrayList<>();
     }
 
-    /**
-     * Shows the notification with the provided message.
-     * If the notification is already shown, append the message to the existing notification.
-     * @param message The message to notify the user about.
-     */
-    public void show(IMessage message) {
+    public synchronized void show(IMessage message) {
+        if (message == null) return;
+        if (mUnreadMessages.size() >= MAX_UNREAD_MESSAGES) {
+            mUnreadMessages.remove(0);
+        }
         mUnreadMessages.add(message);
 
         NotificationCompat.InboxStyle style = new NotificationCompat.InboxStyle();
-        style.setBigContentTitle(mContext.getResources().getQuantityString(R.plurals.notification_unread_many, mUnreadMessages.size(), mUnreadMessages.size()));
+        style.setBigContentTitle(mContext.getResources().getQuantityString(
+                R.plurals.notification_unread_many, mUnreadMessages.size(), mUnreadMessages.size()));
         for (IMessage m : mUnreadMessages) {
             String line = mContext.getString(R.string.notification_message, m.getActorName(), m.getMessage());
             style.addLine(line);
@@ -74,7 +75,6 @@ public class MumlaMessageNotification {
 
         Intent channelListIntent = new Intent(mContext, MumlaActivity.class);
         channelListIntent.putExtra(MumlaActivity.EXTRA_DRAWER_FRAGMENT, DrawerAdapter.ITEM_SERVER);
-        // FLAG_CANCEL_CURRENT ensures that the extra always gets sent.
         PendingIntent pendingIntent = PendingIntent.getActivity(mContext, 0,
                 channelListIntent, FLAG_CANCEL_CURRENT | FLAG_IMMUTABLE);
 
@@ -85,7 +85,9 @@ public class MumlaMessageNotification {
             NotificationChannel chan = new NotificationChannel(channelId, channelName,
                     NotificationManager.IMPORTANCE_DEFAULT);
             NotificationManager manager = mContext.getSystemService(NotificationManager.class);
-            manager.createNotificationChannel(chan);
+            if (manager != null) {
+                manager.createNotificationChannel(chan);
+            }
         }
         NotificationCompat.Builder builder =
                 new NotificationCompat.Builder(mContext, channelId);
@@ -99,20 +101,31 @@ public class MumlaMessageNotification {
                 .setVibrate(VIBRATION_PATTERN)
                 .setStyle(style);
 
-        if (mUnreadMessages.size() > 0)
+        if (!mUnreadMessages.isEmpty()) {
             builder.setNumber(mUnreadMessages.size());
+        }
 
-        final NotificationManagerCompat manager = NotificationManagerCompat.from(mContext);
-        Notification notification = builder.build();
-        manager.notify(NOTIFICATION_ID, notification);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && ContextCompat.checkSelfPermission(mContext, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        notifyCompat(builder.build());
     }
 
-    /**
-     * Dismisses the unread messages notification, marking all messages read.
-     */
-    public void dismiss() {
+    @SuppressLint("MissingPermission")
+    private void notifyCompat(Notification notification) {
+        try {
+            NotificationManagerCompat manager = NotificationManagerCompat.from(mContext);
+            manager.notify(NotificationIds.MESSAGE, notification);
+        } catch (SecurityException ignored) {
+            // POST_NOTIFICATIONS not granted on Android 13+
+        }
+    }
+
+    public synchronized void dismiss() {
         mUnreadMessages.clear();
-        final NotificationManagerCompat manager = NotificationManagerCompat.from(mContext);
-        manager.cancel(NOTIFICATION_ID);
+        NotificationManagerCompat manager = NotificationManagerCompat.from(mContext);
+        manager.cancel(NotificationIds.MESSAGE);
     }
 }

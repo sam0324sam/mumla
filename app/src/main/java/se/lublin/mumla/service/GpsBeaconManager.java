@@ -23,6 +23,7 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 
+import androidx.annotation.Nullable;
 import androidx.core.content.ContextCompat;
 
 import org.json.JSONArray;
@@ -33,25 +34,29 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.Set;
 
+import se.lublin.humla.IHumlaSession;
+import se.lublin.humla.model.HumlaCoreMetrics;
 import se.lublin.humla.model.IUser;
 import se.lublin.mumla.Settings;
+import se.lublin.mumla.telemetry.TelemetryStore;
+import se.lublin.mumla.util.AppExecutors;
+import se.lublin.mumla.util.RemoteLogUploader;
 
 /**
  * Lightweight, low-power GPS beacon uploader for ski walkie-talkies.
  *
  * Architecture (decoupled from Mumble voice chat):
- * 1. Samples GPS (with Network fallback) at adaptive intervals:
- *    - 5 min while moving / skiing
- *    - 10 min when stationary outdoors
- *    - 15-30 min on low battery or stationary Wi-Fi
- * 2. Persists up to 30 unsent track points in SharedPreferences so 4G dead zones on
- *    chairlifts never lose full-day ski tracks.
- * 3. HTTP POSTs batched JSON points directly to <hubUrl>/gps with X-Mumla-Token so
- *    phones can view live markers + full-day tracks on <hubUrl>/map.
+ * 1. Samples GPS (with Network fallback, XTRA injection, GNSS open-sky dynamic extend,
+ *    and Wi-Fi zero-GPS power saving) at adaptive intervals.
+ * 2. Persists up to 30 unsent track points in SharedPreferences off the main thread,
+ *    tagged with monotonic seqIds so concurrent queue overflow never deletes newly added points.
+ * 3. HTTP POSTs batched JSON points + optional compact telemetry metrics directly to
+ *    <hubUrl>/gps with X-Mumla-Token so phones can view live markers, tracks, & health.
  */
 public class GpsBeaconManager {
     private static final String TAG = "GpsBeaconManager";
@@ -79,17 +84,29 @@ public class GpsBeaconManager {
     private static final String PREFS_NAME = "mumla_gps_beacon_prefs";
     private static final String KEY_PENDING_QUEUE = "pending_gps_points_v2";
 
+    private static final class QueuedPoint {
+        final long seqId;
+        final JSONObject payload;
+
+        QueuedPoint(long seqId, JSONObject payload) {
+            this.seqId = seqId;
+            this.payload = payload;
+        }
+    }
+
     private static volatile GpsBeaconManager sInstance;
 
     private final Context mContext;
     private final SharedPreferences mPrefs;
     private final Handler mMainHandler;
-    private final ScheduledExecutorService mExecutor;
 
     private final Object mQueueLock = new Object();
-    private final List<JSONObject> mPendingQueue = new ArrayList<>();
+    private final Object mFlushLock = new Object();
+    private final List<QueuedPoint> mPendingQueue = new ArrayList<>();
+    private long mNextSeqId = 1L;
+    private volatile boolean mQueueLoaded = false;
 
-    private MumlaService mService;
+    private volatile MumlaService mService;
     private boolean mStarted = false;
 
     private Location mLastAccurateLocation;
@@ -102,11 +119,11 @@ public class GpsBeaconManager {
 
     private volatile int mLatestBatteryPercent = 100;
     private volatile boolean mLatestIsCharging = false;
-    private volatile int mLastReportedBatteryPercent = -1;
-    private volatile boolean mLastReportedIsCharging = false;
 
     private volatile boolean mFixInProgress = false;
     private boolean mFixExtended = false;
+    private long mFixStartedElapsedMs = 0L;
+    private String mPendingImmediateReason = null;
     private LocationListener mActiveListener;
     private Location mActiveNetworkFix;
     private Location mActiveCoarseGpsFix;
@@ -162,13 +179,8 @@ public class GpsBeaconManager {
     private GpsBeaconManager(Context context) {
         mContext = context;
         mPrefs = mContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        mMainHandler = new Handler(Looper.getMainLooper());
-        mExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "GpsBeaconWorker");
-            t.setDaemon(true);
-            return t;
-        });
-        loadPendingQueue();
+        mMainHandler = AppExecutors.mainHandler();
+        AppExecutors.io().execute(this::ensureQueueLoadedSync);
     }
 
     public synchronized void start(MumlaService service) {
@@ -179,7 +191,11 @@ public class GpsBeaconManager {
         mStarted = true;
         mHadWifi = isWifiConnected();
         registerNetworkCallbacks();
-        Log.i(TAG, "GpsBeaconManager started (HTTP Hub mode, queued=" + mPendingQueue.size() + ", wifi=" + mHadWifi + ")");
+        int queuedCount;
+        synchronized (mQueueLock) {
+            queuedCount = mPendingQueue.size();
+        }
+        Log.i(TAG, "GpsBeaconManager started (HTTP Hub mode, queued=" + queuedCount + ", wifi=" + mHadWifi + ")");
         mMainHandler.removeCallbacks(mPeriodicBeaconRunnable);
         mMainHandler.postDelayed(mPeriodicBeaconRunnable, INITIAL_DELAY_MS);
         flushPendingQueueAsync();
@@ -241,6 +257,8 @@ public class GpsBeaconManager {
                     if (hasPending) {
                         flushPendingQueueAsync();
                     }
+                    // Also trigger pending crash report upload when connectivity returns
+                    RemoteLogUploader.uploadPendingCrashIfAny(mContext);
                 }
             };
             cm.registerNetworkCallback(internetReq, mInternetNetworkCallback);
@@ -303,17 +321,18 @@ public class GpsBeaconManager {
     }
 
     public String getConnectedUserName() {
+        MumlaService service = mService;
         try {
-            if (mService != null && mService.isConnected()) {
-                IUser self = mService.HumlaSession().getSessionUser();
+            if (service != null && service.isConnected()) {
+                IUser self = service.HumlaSession().getSessionUser();
                 if (self != null && self.getName() != null && !self.getName().trim().isEmpty()) {
                     return self.getName().trim();
                 }
             }
         } catch (Exception ignored) {}
         try {
-            if (mService != null && mService.getTargetServer() != null) {
-                String u = mService.getTargetServer().getUsername();
+            if (service != null && service.getTargetServer() != null) {
+                String u = service.getTargetServer().getUsername();
                 if (u != null && !u.trim().isEmpty()) return u.trim();
             }
         } catch (Exception ignored) {}
@@ -377,6 +396,9 @@ public class GpsBeaconManager {
         mWifiStationary = false;
 
         if (mFixInProgress) {
+            if (reasonTag != null && !reasonTag.isEmpty()) {
+                mPendingImmediateReason = reasonTag;
+            }
             return;
         }
 
@@ -399,6 +421,8 @@ public class GpsBeaconManager {
 
         mFixInProgress = true;
         mFixExtended = false;
+        mFixStartedElapsedMs = SystemClock.elapsedRealtime();
+        mPendingImmediateReason = reasonTag;
         mActiveNetworkFix = null;
         mActiveCoarseGpsFix = null;
         mPeakVisibleSats = 0;
@@ -427,7 +451,7 @@ public class GpsBeaconManager {
                         }
                         return;
                     }
-                    onFixResolved(loc, "GPS", reasonTag);
+                    onFixResolved(loc, "GPS", mPendingImmediateReason);
                 } else {
                     mActiveNetworkFix = loc;
                 }
@@ -474,21 +498,25 @@ public class GpsBeaconManager {
                 mMainHandler.postDelayed(mFixTimeoutRunnable, GPS_OUTDOOR_EXTEND_MS);
                 return;
             }
+            String effectiveReason = mPendingImmediateReason;
             if (mActiveCoarseGpsFix != null) {
-                onFixResolved(mActiveCoarseGpsFix, "GPS粗略", reasonTag);
+                onFixResolved(mActiveCoarseGpsFix, "GPS粗略", effectiveReason);
             } else if (mActiveNetworkFix != null) {
                 mConsecutiveColdFailures++;
-                onFixResolved(mActiveNetworkFix, "網路定位", reasonTag);
+                onFixResolved(mActiveNetworkFix, "網路定位", effectiveReason);
             } else {
                 mConsecutiveColdFailures++;
                 Location fallback = getBestLastKnownLocation(lm);
                 if (fallback != null) {
-                    onFixResolved(fallback, "最後已知", reasonTag);
+                    onFixResolved(fallback, "最後已知", effectiveReason);
                 } else {
                     Log.w(TAG, "GPS fix timed out with no fallback (coldFailures=" + mConsecutiveColdFailures
                             + ", sats=" + mPeakUsedSats + "/" + mPeakVisibleSats
                             + ", sig=" + mPeakSignalSats + ", maxCn0=" + Math.round(mPeakMaxCn0)
                             + ", eph=" + mPeakEphSats + ")");
+                    TelemetryStore telemetry = TelemetryStore.getInstance(mContext);
+                    telemetry.incrementCounter("gps_timeout_total");
+                    telemetry.recordEvent(TelemetryStore.EVENT_SYS_GPS_TIMEOUT, mConsecutiveColdFailures, mPeakVisibleSats);
                     cancelActiveFix();
                 }
             }
@@ -567,12 +595,21 @@ public class GpsBeaconManager {
 
     private void onFixResolved(Location loc, String sourceTag, String reasonTag) {
         boolean wasColdBackoff = (mConsecutiveColdFailures > 0);
+        long fixDurationMs = mFixStartedElapsedMs > 0L
+                ? Math.max(0L, SystemClock.elapsedRealtime() - mFixStartedElapsedMs) : 0L;
         int usedSats = mPeakUsedSats;
         int visibleSats = mPeakVisibleSats;
         int sigSats = mPeakSignalSats;
         int ephSats = mPeakEphSats;
         int maxCn0 = Math.round(mPeakMaxCn0);
         cancelActiveFix();
+
+        TelemetryStore telemetry = TelemetryStore.getInstance(mContext);
+        telemetry.incrementCounter("gps_sample_total");
+        if (fixDurationMs > 0L) {
+            telemetry.recordLatencyMs("gps_fix_duration_ms", fixDurationMs);
+        }
+
         Log.i(TAG, "Location resolved via " + sourceTag
                 + " (acc=" + (loc.hasAccuracy() ? Math.round(loc.getAccuracy()) + "m" : "n/a")
                 + ", sats=" + usedSats + "/" + visibleSats
@@ -597,8 +634,11 @@ public class GpsBeaconManager {
         enqueueAndUpload(loc, sourceTag, reasonTag);
     }
 
+    @SuppressLint("MissingPermission")
     private void cancelActiveFix() {
         mFixInProgress = false;
+        mFixStartedElapsedMs = 0L;
+        mPendingImmediateReason = null;
         if (mFixTimeoutRunnable != null) {
             mMainHandler.removeCallbacks(mFixTimeoutRunnable);
             mFixTimeoutRunnable = null;
@@ -631,109 +671,176 @@ public class GpsBeaconManager {
     }
 
     private void enqueueAndUpload(Location loc, String sourceTag, String reasonTag) {
-        JSONObject point = new JSONObject();
-        try {
-            point.put("user", getConnectedUserName());
-            point.put("lat", loc.getLatitude());
-            point.put("lng", loc.getLongitude());
-            point.put("ts", System.currentTimeMillis());
-            point.put("bat", mLatestBatteryPercent);
-            point.put("charging", mLatestIsCharging);
-            point.put("src", sourceTag);
-            if (loc.hasAltitude()) point.put("alt", loc.getAltitude());
-            if (loc.hasAccuracy()) point.put("acc", loc.getAccuracy());
-            if (reasonTag != null && !reasonTag.isEmpty()) point.put("note", reasonTag);
-        } catch (Exception e) {
-            return;
-        }
+        final String user = getConnectedUserName();
+        final double lat = loc.getLatitude();
+        final double lng = loc.getLongitude();
+        final long ts = System.currentTimeMillis();
+        final int bat = mLatestBatteryPercent;
+        final boolean charging = mLatestIsCharging;
+        final boolean hasAlt = loc.hasAltitude();
+        final double alt = hasAlt ? loc.getAltitude() : 0.0;
+        final boolean hasAcc = loc.hasAccuracy();
+        final float acc = hasAcc ? loc.getAccuracy() : 0f;
 
-        mLastReportedBatteryPercent = mLatestBatteryPercent;
-        mLastReportedIsCharging = mLatestIsCharging;
+        // Perform JSON serialization, SharedPreferences persistence, and HTTP upload off the main thread
+        AppExecutors.io().execute(() -> {
+            ensureQueueLoadedSync();
 
-        synchronized (mQueueLock) {
-            mPendingQueue.add(point);
-            while (mPendingQueue.size() > MAX_PENDING_QUEUE) {
-                mPendingQueue.remove(0);
+            JSONObject point = new JSONObject();
+            try {
+                point.put("user", user);
+                point.put("lat", lat);
+                point.put("lng", lng);
+                point.put("ts", ts);
+                point.put("bat", bat);
+                point.put("charging", charging);
+                point.put("src", sourceTag);
+                if (hasAlt) point.put("alt", alt);
+                if (hasAcc) point.put("acc", acc);
+                if (reasonTag != null && !reasonTag.isEmpty()) point.put("note", reasonTag);
+            } catch (Exception e) {
+                return;
             }
-            savePendingQueueLocked();
-        }
-        flushPendingQueueAsync();
+
+            synchronized (mQueueLock) {
+                long seqId = mNextSeqId++;
+                mPendingQueue.add(new QueuedPoint(seqId, point));
+                while (mPendingQueue.size() > MAX_PENDING_QUEUE) {
+                    mPendingQueue.remove(0);
+                    TelemetryStore.getInstance(mContext).incrementCounter("gps_queue_dropped_total");
+                }
+                savePendingQueueLocked();
+            }
+
+            flushPendingQueueSync();
+        });
     }
 
     private void flushPendingQueueAsync() {
-        mExecutor.execute(this::flushPendingQueueSync);
+        AppExecutors.io().execute(this::flushPendingQueueSync);
     }
 
     private void flushPendingQueueSync() {
-        List<JSONObject> batch;
-        synchronized (mQueueLock) {
-            if (mPendingQueue.isEmpty()) return;
-            batch = new ArrayList<>(mPendingQueue);
-        }
+        synchronized (mFlushLock) {
+            ensureQueueLoadedSync();
 
-        Settings settings = Settings.getInstance(mContext);
-        String hubUrl = settings.getHubUrl();
-        if (hubUrl == null || hubUrl.trim().isEmpty()) {
-            Log.w(TAG, "Hub URL not configured; keeping " + batch.size() + " GPS point(s) queued.");
-            return;
-        }
-        String endpoint = hubUrl.trim().replaceAll("/+$", "") + "/gps";
-        String token = settings.getHubToken();
-
-        HttpURLConnection conn = null;
-        try {
-            JSONArray arr = new JSONArray();
-            for (JSONObject p : batch) arr.put(p);
-            byte[] body = arr.toString().getBytes(StandardCharsets.UTF_8);
-
-            conn = (HttpURLConnection) new URL(endpoint).openConnection();
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(10000);
-            conn.setReadTimeout(12000);
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            if (token != null && !token.trim().isEmpty()) {
-                conn.setRequestProperty("X-Mumla-Token", token.trim());
-            }
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(body);
+            List<QueuedPoint> batch;
+            synchronized (mQueueLock) {
+                if (mPendingQueue.isEmpty()) return;
+                batch = new ArrayList<>(mPendingQueue);
             }
 
-            int code = conn.getResponseCode();
-            if (code >= 200 && code < 300) {
-                synchronized (mQueueLock) {
-                    mPendingQueue.removeAll(batch);
-                    savePendingQueueLocked();
+            Settings settings = Settings.getInstance(mContext);
+            String hubUrl = settings.getHubUrl();
+            if (hubUrl == null || hubUrl.trim().isEmpty()) {
+                Log.w(TAG, "Hub URL not configured; keeping " + batch.size() + " GPS point(s) queued.");
+                return;
+            }
+            String endpoint = hubUrl.trim().replaceAll("/+$", "") + "/gps";
+            String token = settings.getHubToken();
+
+            HttpURLConnection conn = null;
+            try {
+                JSONArray pointsArr = new JSONArray();
+                Set<Long> uploadedSeqIds = new HashSet<>(batch.size());
+                for (QueuedPoint qp : batch) {
+                    pointsArr.put(qp.payload);
+                    uploadedSeqIds.add(qp.seqId);
                 }
-                Log.i(TAG, "Uploaded " + batch.size() + " GPS point(s) to " + endpoint + " (HTTP " + code + ")");
-            } else {
-                Log.w(TAG, "GPS upload HTTP " + code + " to " + endpoint + "; will retry later.");
+
+                // Attach compact TelemetryStore + HumlaCoreMetrics piggyback payload (< 400 bytes)
+                JSONObject envelope = new JSONObject();
+                envelope.put("points", pointsArr);
+                JSONObject metricsJson = TelemetryStore.getInstance(mContext).toMetricsJson(snapshotCoreMetrics());
+                if (metricsJson.length() > 0) {
+                    envelope.put("metrics", metricsJson);
+                }
+                byte[] body = envelope.toString().getBytes(StandardCharsets.UTF_8);
+
+                conn = (HttpURLConnection) new URL(endpoint).openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(10000);
+                conn.setReadTimeout(12000);
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                if (token != null && !token.trim().isEmpty()) {
+                    conn.setRequestProperty("X-Mumla-Token", token.trim());
+                }
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body);
+                }
+
+                int code = conn.getResponseCode();
+                if (code >= 200 && code < 300) {
+                    synchronized (mQueueLock) {
+                        // Remove ONLY items whose monotonic seqId was actually uploaded,
+                        // preventing concurrent enqueue/eviction from ever deleting newer points.
+                        Iterator<QueuedPoint> it = mPendingQueue.iterator();
+                        while (it.hasNext()) {
+                            if (uploadedSeqIds.contains(it.next().seqId)) {
+                                it.remove();
+                            }
+                        }
+                        savePendingQueueLocked();
+                    }
+                    TelemetryStore.getInstance(mContext).incrementCounter("gps_upload_ok_total");
+                    Log.i(TAG, "Uploaded " + batch.size() + " GPS point(s) to " + endpoint + " (HTTP " + code + ")");
+                } else {
+                    TelemetryStore telemetry = TelemetryStore.getInstance(mContext);
+                    telemetry.incrementCounter("gps_upload_fail_total");
+                    telemetry.recordEvent(TelemetryStore.EVENT_SYS_HUB_FAIL, code, 0);
+                    Log.w(TAG, "GPS upload HTTP " + code + " to " + endpoint + "; will retry later.");
+                }
+            } catch (Exception e) {
+                TelemetryStore.getInstance(mContext).incrementCounter("gps_upload_fail_total");
+                Log.w(TAG, "GPS upload failed (offline?): " + e.getMessage());
+            } finally {
+                if (conn != null) conn.disconnect();
             }
-        } catch (Exception e) {
-            Log.w(TAG, "GPS upload failed (offline?): " + e.getMessage());
-        } finally {
-            if (conn != null) conn.disconnect();
         }
     }
 
-    private void loadPendingQueue() {
+    @Nullable
+    private HumlaCoreMetrics snapshotCoreMetrics() {
+        try {
+            MumlaService service = mService;
+            if (service != null && service.isConnected()) {
+                IHumlaSession session = service.HumlaSession();
+                if (session != null) {
+                    return session.getCoreMetricsSnapshot();
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private void ensureQueueLoadedSync() {
+        if (mQueueLoaded) return;
         synchronized (mQueueLock) {
+            if (mQueueLoaded) return;
             mPendingQueue.clear();
             String raw = mPrefs.getString(KEY_PENDING_QUEUE, null);
-            if (raw == null || raw.isEmpty()) return;
-            try {
-                JSONArray arr = new JSONArray(raw);
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject obj = arr.optJSONObject(i);
-                    if (obj != null) mPendingQueue.add(obj);
-                }
-            } catch (Exception ignored) {}
+            if (raw != null && !raw.isEmpty()) {
+                try {
+                    JSONArray arr = new JSONArray(raw);
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject obj = arr.optJSONObject(i);
+                        if (obj != null) {
+                            mPendingQueue.add(new QueuedPoint(mNextSeqId++, obj));
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+            mQueueLoaded = true;
         }
     }
 
     private void savePendingQueueLocked() {
         JSONArray arr = new JSONArray();
-        for (JSONObject p : mPendingQueue) arr.put(p);
+        for (QueuedPoint qp : mPendingQueue) {
+            arr.put(qp.payload);
+        }
         mPrefs.edit().putString(KEY_PENDING_QUEUE, arr.toString()).apply();
     }
 }
