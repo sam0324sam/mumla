@@ -109,9 +109,9 @@ class HubServerTestCase(unittest.TestCase):
 
     # 1. Fail-Closed Auth
     def test_fail_closed_when_tokens_missing_or_too_short(self) -> None:
-        for bad_val in ("", "too-short-15chr"):
-            hub.HUB_TOKEN = bad_val
-            hub.LOG_VIEW_PASSWORD = bad_val
+        for bad_write, bad_view in (("", ""), ("too-short-15chr", "too-short11")):
+            hub.HUB_TOKEN = bad_write
+            hub.LOG_VIEW_PASSWORD = bad_view
             hub.ALLOW_SHARED_VIEW_TOKEN = False
 
             status, _, data = self._request("GET", "/health")
@@ -121,17 +121,17 @@ class HubServerTestCase(unittest.TestCase):
             self.assertFalse(payload["view_auth_ready"])
 
             st_log, _, _ = self._request(
-                "POST", "/log", b"hello", {"X-Mumla-Token": bad_val}
+                "POST", "/log", b"hello", {"X-Mumla-Token": bad_write}
             )
             self.assertEqual(st_log, 503)
 
             st_gps, _, _ = self._request(
-                "POST", "/gps", b'{"lat":36.7,"lng":137.8}', {"X-Mumla-Token": bad_val}
+                "POST", "/gps", b'{"lat":36.7,"lng":137.8}', {"X-Mumla-Token": bad_write}
             )
             self.assertEqual(st_gps, 503)
 
             for view_route in ("/logs", "/map", "/api/gps", "/api/health"):
-                st_view, _, _ = self._request("GET", view_route, headers={"X-Mumla-Token": bad_val})
+                st_view, _, _ = self._request("GET", view_route, headers={"X-Mumla-Token": bad_view})
                 self.assertEqual(st_view, 503, f"{view_route} must fail-closed with 503")
 
     # 2. Read/Write Secret Separation & Opt-In Fallback

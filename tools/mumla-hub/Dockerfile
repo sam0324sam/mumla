@@ -1,6 +1,6 @@
 FROM python:3.12-alpine
 
-RUN addgroup -S mumla && adduser -S -G mumla -H -D mumla \
+RUN addgroup -g 10001 -S mumla && adduser -u 10001 -S -G mumla -H -D mumla \
     && mkdir -p /app /data \
     && chown -R mumla:mumla /app /data
 

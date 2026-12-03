@@ -42,6 +42,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 PORT = int(os.environ.get("PORT", "8088"))
 MIN_TOKEN_LEN = 16
+MIN_VIEW_PASSWORD_LEN = 12
 HUB_TOKEN = os.environ.get("HUB_TOKEN", "").strip()
 # Separate view password for /logs, /map, /api/gps, /api/health.
 # By default, sharing HUB_TOKEN is DISABLED (fail-closed) unless ALLOW_SHARED_VIEW_TOKEN=true is explicitly set.
@@ -183,24 +184,24 @@ def _ensure_data_dirs() -> None:
     GPS_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def _is_valid_secret(secret: str) -> bool:
-    return bool(secret) and len(secret) >= MIN_TOKEN_LEN
+def _is_valid_secret(secret: str, min_len: int = MIN_TOKEN_LEN) -> bool:
+    return bool(secret) and len(secret) >= min_len
 
 
 def _get_write_secret() -> Optional[str]:
-    return HUB_TOKEN if _is_valid_secret(HUB_TOKEN) else None
+    return HUB_TOKEN if _is_valid_secret(HUB_TOKEN, MIN_TOKEN_LEN) else None
 
 
 def _get_view_secret() -> Optional[str]:
     if LOG_VIEW_PASSWORD:
-        return LOG_VIEW_PASSWORD if _is_valid_secret(LOG_VIEW_PASSWORD) else None
+        return LOG_VIEW_PASSWORD if _is_valid_secret(LOG_VIEW_PASSWORD, MIN_VIEW_PASSWORD_LEN) else None
     if ALLOW_SHARED_VIEW_TOKEN:
         return _get_write_secret()
     return None
 
 
-def _verify_secret(provided: str, expected: Optional[str]) -> bool:
-    if not expected or len(expected) < MIN_TOKEN_LEN:
+def _verify_secret(provided: str, expected: Optional[str], min_len: int = MIN_VIEW_PASSWORD_LEN) -> bool:
+    if not expected or len(expected) < min_len:
         return False
     return hmac.compare_digest(provided or "", expected)
 
@@ -1885,7 +1886,7 @@ def _log_startup_security_warnings() -> None:
         )
     if _get_view_secret() is None:
         print(
-            f"[mumla-hub] ERROR: LOG_VIEW_PASSWORD is unset or shorter than {MIN_TOKEN_LEN} chars "
+            f"[mumla-hub] ERROR: LOG_VIEW_PASSWORD is unset or shorter than {MIN_VIEW_PASSWORD_LEN} chars "
             f"(ALLOW_SHARED_VIEW_TOKEN={ALLOW_SHARED_VIEW_TOKEN})! "
             "View endpoints (/logs, /map, /api/gps, /api/health) will FAIL-CLOSED with 503 Service Unavailable.",
             flush=True,
