@@ -136,14 +136,16 @@ public class PttSoundManager {
                         AudioTrack.MODE_STATIC
                 );
             }
-            if (track.getState() != AudioTrack.STATE_INITIALIZED) {
-                Log.w(TAG, "AudioTrack failed to reach STATE_INITIALIZED (state=" + track.getState() + ")");
+            // MODE_STATIC tracks start in STATE_NO_STATIC_DATA until write() loads the PCM buffer;
+            // only STATE_UNINITIALIZED indicates creation failure.
+            if (track.getState() == AudioTrack.STATE_UNINITIALIZED) {
+                Log.w(TAG, "AudioTrack failed to initialize (STATE_UNINITIALIZED)");
                 releaseTrack(track);
                 return null;
             }
             int written = track.write(samples, 0, samples.length);
-            if (written < 0) {
-                Log.w(TAG, "AudioTrack static write failed: " + written);
+            if (written < 0 || track.getState() != AudioTrack.STATE_INITIALIZED) {
+                Log.w(TAG, "AudioTrack static write failed: written=" + written + ", state=" + track.getState());
                 releaseTrack(track);
                 return null;
             }

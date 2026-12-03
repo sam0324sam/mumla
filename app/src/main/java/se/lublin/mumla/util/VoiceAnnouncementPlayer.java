@@ -203,7 +203,9 @@ public class VoiceAnnouncementPlayer {
                         AudioTrack.MODE_STATIC,
                         AudioManager.AUDIO_SESSION_ID_GENERATE
                 );
-                if (track.getState() != AudioTrack.STATE_INITIALIZED) {
+                // MODE_STATIC tracks start in STATE_NO_STATIC_DATA until write() loads PCM data.
+                if (track.getState() == AudioTrack.STATE_UNINITIALIZED) {
+                    Log.w(TAG, "Voice AudioTrack failed to initialize (STATE_UNINITIALIZED)");
                     releaseTrackQuietly(track);
                     releaseWakeLockIfCurrent(gen);
                     return;
@@ -218,7 +220,8 @@ public class VoiceAnnouncementPlayer {
                         allPcm.length,
                         AudioTrack.MODE_STATIC
                 );
-                if (track.getState() != AudioTrack.STATE_INITIALIZED) {
+                if (track.getState() == AudioTrack.STATE_UNINITIALIZED) {
+                    Log.w(TAG, "Voice AudioTrack failed to initialize (STATE_UNINITIALIZED)");
                     releaseTrackQuietly(track);
                     releaseWakeLockIfCurrent(gen);
                     return;
@@ -226,7 +229,13 @@ public class VoiceAnnouncementPlayer {
                 track.setStereoVolume(volume, volume);
             }
 
-            track.write(allPcm, 0, allPcm.length);
+            int written = track.write(allPcm, 0, allPcm.length);
+            if (written < 0 || track.getState() != AudioTrack.STATE_INITIALIZED) {
+                Log.w(TAG, "Voice AudioTrack static write failed: written=" + written + ", state=" + track.getState());
+                releaseTrackQuietly(track);
+                releaseWakeLockIfCurrent(gen);
+                return;
+            }
 
             synchronized (this) {
                 if (mReleased || mPlaybackGeneration != gen) {
