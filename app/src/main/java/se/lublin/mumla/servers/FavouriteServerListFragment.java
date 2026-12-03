@@ -20,6 +20,7 @@ package se.lublin.mumla.servers;
 import android.app.Activity;
 import android.content.Intent;
 import android.os.Bundle;
+import android.util.Log;
 import android.view.LayoutInflater;
 import android.view.Menu;
 import android.view.MenuInflater;
@@ -34,18 +35,21 @@ import androidx.fragment.app.Fragment;
 
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import se.lublin.humla.model.Server;
 import se.lublin.mumla.R;
+import se.lublin.mumla.app.UiBackgroundExecutor;
 import se.lublin.mumla.db.DatabaseProvider;
+import se.lublin.mumla.db.MumlaDatabase;
 
 /**
  * Displays a list of servers, and allows the user to connect and edit them.
  * @author morlunk
- *
  */
 public class FavouriteServerListFragment extends Fragment implements OnItemClickListener, FavouriteServerAdapter.FavouriteServerAdapterMenuListener {
+    private static final String TAG = FavouriteServerListFragment.class.getName();
 
     private ServerConnectHandler mConnectHandler;
     private DatabaseProvider mDatabaseProvider;
@@ -63,10 +67,10 @@ public class FavouriteServerListFragment extends Fragment implements OnItemClick
         super.onAttach(activity);
 
         try {
-            mConnectHandler = (ServerConnectHandler)activity;
+            mConnectHandler = (ServerConnectHandler) activity;
             mDatabaseProvider = (DatabaseProvider) activity;
         } catch (ClassCastException e) {
-            throw new ClassCastException(activity.toString()+" must implement ServerConnectHandler!");
+            throw new ClassCastException(activity.toString() + " must implement ServerConnectHandler!");
         }
     }
 
@@ -74,7 +78,7 @@ public class FavouriteServerListFragment extends Fragment implements OnItemClick
     public View onCreateView(LayoutInflater inflater, ViewGroup container,
                              Bundle savedInstanceState) {
         View view = inflater.inflate(R.layout.fragment_server_list, container, false);
-        mServerGrid = (GridView) view.findViewById(R.id.server_list_grid);
+        mServerGrid = view.findViewById(R.id.server_list_grid);
         mServerGrid.setOnItemClickListener(this);
         mServerGrid.setEmptyView(view.findViewById(R.id.server_list_grid_empty));
 
@@ -101,27 +105,36 @@ public class FavouriteServerListFragment extends Fragment implements OnItemClick
             addServer();
             return true;
         } else if (itemId == R.id.menu_quick_connect) {
-            ServerEditFragment.createServerEditDialog(getActivity(), null, ServerEditFragment.Action.CONNECT_ACTION, true)
-                    .show(getFragmentManager(), "serverInfo");
+            if (isAdded() && getActivity() != null && !getParentFragmentManager().isStateSaved()) {
+                ServerEditFragment.createServerEditDialog(getActivity(), null, ServerEditFragment.Action.CONNECT_ACTION, true)
+                        .show(getParentFragmentManager(), "serverInfo");
+            }
             return true;
         }
         return super.onOptionsItemSelected(item);
     }
 
     public void addServer() {
-        ServerEditFragment.createServerEditDialog(getActivity(), null, ServerEditFragment.Action.ADD_ACTION, false)
-                .show(getFragmentManager(), "serverInfo");
+        if (isAdded() && getActivity() != null && !getParentFragmentManager().isStateSaved()) {
+            ServerEditFragment.createServerEditDialog(getActivity(), null, ServerEditFragment.Action.ADD_ACTION, false)
+                    .show(getParentFragmentManager(), "serverInfo");
+        }
     }
 
     public void editServer(Server server) {
-        ServerEditFragment.createServerEditDialog(getActivity(), server, ServerEditFragment.Action.EDIT_ACTION, false)
-                .show(getFragmentManager(), "serverInfo");
+        if (isAdded() && getActivity() != null && !getParentFragmentManager().isStateSaved()) {
+            ServerEditFragment.createServerEditDialog(getActivity(), server, ServerEditFragment.Action.EDIT_ACTION, false)
+                    .show(getParentFragmentManager(), "serverInfo");
+        }
     }
 
     public void shareServer(Server server) {
+        if (!isAdded() || server == null) {
+            return;
+        }
         // Build Mumble server URL
         String serverUrl = "mumble://" + server.getHost()
-            + (server.getPort() == 0 ? "" : ":" + server.getPort()) + "/";
+                + (server.getPort() == 0 ? "" : ":" + server.getPort()) + "/";
 
         Intent intent = new Intent();
         intent.setAction(Intent.ACTION_SEND);
@@ -131,35 +144,76 @@ public class FavouriteServerListFragment extends Fragment implements OnItemClick
     }
 
     public void deleteServer(final Server server) {
+        if (!isAdded() || server == null) {
+            return;
+        }
         new MaterialAlertDialogBuilder(requireContext())
                 .setMessage(R.string.confirm_delete_server)
                 .setPositiveButton(R.string.delete, (dialog, which) -> {
-                    mDatabaseProvider.getDatabase().removeServer(server);
-                    mServerAdapter.remove(server);
+                    final MumlaDatabase db = mDatabaseProvider != null ? mDatabaseProvider.getDatabase() : null;
+                    if (mServerAdapter != null) {
+                        mServerAdapter.remove(server);
+                    }
+                    if (db != null) {
+                        UiBackgroundExecutor.execute(() -> {
+                            try {
+                                db.removeServer(server);
+                            } catch (Exception e) {
+                                Log.w(TAG, "Failed to remove server from DB", e);
+                            }
+                        });
+                    }
                 })
                 .setNegativeButton(android.R.string.cancel, null)
                 .show();
     }
 
     public void updateServers() {
-        List<Server> servers = getServers();
-        mServerAdapter = new FavouriteServerAdapter(getActivity(), servers, this);
-        mServerGrid.setAdapter(mServerAdapter);
+        final MumlaDatabase db = mDatabaseProvider != null ? mDatabaseProvider.getDatabase() : null;
+        if (db == null) {
+            return;
+        }
+        UiBackgroundExecutor.execute(() -> {
+            List<Server> fetched;
+            try {
+                fetched = db.getServers();
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to load servers from DB", e);
+                fetched = new ArrayList<>();
+            }
+            final List<Server> servers = fetched != null ? new ArrayList<>(fetched) : new ArrayList<>();
+            UiBackgroundExecutor.postMain(() -> {
+                if (!isAdded() || getActivity() == null || mServerGrid == null) {
+                    return;
+                }
+                if (mServerAdapter == null) {
+                    mServerAdapter = new FavouriteServerAdapter(getActivity(), servers, this);
+                    mServerGrid.setAdapter(mServerAdapter);
+                } else {
+                    mServerAdapter.replaceServers(servers);
+                }
+            });
+        });
     }
 
-
-
     public List<Server> getServers() {
-        List<Server> servers = mDatabaseProvider.getDatabase().getServers();
-        return servers;
+        if (mDatabaseProvider == null || mDatabaseProvider.getDatabase() == null) {
+            return new ArrayList<>();
+        }
+        return mDatabaseProvider.getDatabase().getServers();
     }
 
     @Override
     public void onItemClick(AdapterView<?> arg0, View arg1, int arg2, long arg3) {
-        mConnectHandler.connectToServer(mServerAdapter.getItem(arg2));
+        if (mServerAdapter != null && mConnectHandler != null) {
+            Server server = mServerAdapter.getItem(arg2);
+            if (server != null) {
+                mConnectHandler.connectToServer(server);
+            }
+        }
     }
 
-    public static interface ServerConnectHandler {
-        public void connectToServer(Server server);
+    public interface ServerConnectHandler {
+        void connectToServer(Server server);
     }
 }

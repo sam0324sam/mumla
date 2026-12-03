@@ -17,9 +17,14 @@
 
 package se.lublin.mumla.channel;
 
+import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.res.TypedArray;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.LayoutInflater;
@@ -54,6 +59,9 @@ import se.lublin.humla.util.IHumlaObserver;
 import se.lublin.humla.util.VoiceTargetMode;
 import se.lublin.mumla.R;
 import se.lublin.mumla.Settings;
+import se.lublin.mumla.app.MumlaActivity;
+import se.lublin.mumla.service.IMumlaService;
+import se.lublin.mumla.telemetry.TelemetryStore;
 import se.lublin.mumla.util.DisplayClarityHelper;
 import se.lublin.mumla.util.HumlaServiceFragment;
 
@@ -63,6 +71,7 @@ import se.lublin.mumla.util.HumlaServiceFragment;
  */
 public class ChannelFragment extends HumlaServiceFragment implements SharedPreferences.OnSharedPreferenceChangeListener, ChatTargetProvider {
     private static final String TAG = ChannelFragment.class.getName();
+    private static final long PTT_FEEDBACK_TIMEOUT_MS = 2000L;
 
     private ViewPager mViewPager;
     private PagerTabStrip mTabStrip;
@@ -75,21 +84,32 @@ public class ChannelFragment extends HumlaServiceFragment implements SharedPrefe
 
     private ChatTarget mChatTarget;
     /** Chat target listeners, notified when the chat target is changed. */
-    private List<OnChatTargetSelectedListener> mChatTargetListeners = new ArrayList<OnChatTargetSelectedListener>();
+    private final List<OnChatTargetSelectedListener> mChatTargetListeners = new ArrayList<>();
 
     /** True iff the talk button has been hidden (e.g. when muted) */
     private boolean mTalkButtonHidden;
 
-    private HumlaObserver mObserver = new HumlaObserver() {
+    /** Touch PTT state & UI feedback latency/stuck-key monitoring */
+    private boolean mTouchPttActive = false;
+    private long mTouchPttDownElapsedMs = 0L;
+    private final Handler mUiHandler = new Handler(Looper.getMainLooper());
+    private final Runnable mPttFeedbackWatchdog = () -> {
+        if (mTouchPttActive && isAdded() && getContext() != null) {
+            Log.w(TAG, "PTT UI feedback timeout (>2s without TALKING state)");
+            TelemetryStore.getInstance(getContext()).recordEvent("UI-503", 1, 0);
+        }
+    };
+
+    private final HumlaObserver mObserver = new HumlaObserver() {
         @Override
         public void onUserTalkStateUpdated(IUser user) {
-            if (getService() == null || !getService().isConnected()) {
+            if (!isAdded() || mTalkButton == null || getService() == null || !getService().isConnected()) {
                 return;
             }
             int selfSession;
             try {
                 selfSession = getService().HumlaSession().getSessionId();
-            } catch (HumlaDisconnectedException|IllegalStateException e) {
+            } catch (HumlaDisconnectedException | IllegalStateException e) {
                 Log.d(TAG, "exception in onUserTalkStateUpdated: " + e);
                 return;
             }
@@ -97,27 +117,30 @@ public class ChannelFragment extends HumlaServiceFragment implements SharedPrefe
                 // Manually set button selection colour when we receive a talk state update.
                 // This allows representation of talk state when using hot corners and PTT toggle.
                 switch (user.getTalkState()) {
-                case TALKING:
-                case SHOUTING:
-                case WHISPERING:
-                    mTalkButton.setPressed(true);
-                    break;
-                case PASSIVE:
-                    mTalkButton.setPressed(false);
-                    break;
+                    case TALKING:
+                    case SHOUTING:
+                    case WHISPERING:
+                        mUiHandler.removeCallbacks(mPttFeedbackWatchdog);
+                        mTalkButton.setPressed(true);
+                        recordPttFeedbackLatency();
+                        break;
+                    case PASSIVE:
+                        mUiHandler.removeCallbacks(mPttFeedbackWatchdog);
+                        mTalkButton.setPressed(false);
+                        break;
                 }
             }
         }
 
         @Override
         public void onUserStateUpdated(IUser user) {
-            if (getService() == null || !getService().isConnected()) {
+            if (!isAdded() || getService() == null || !getService().isConnected()) {
                 return;
             }
             int selfSession;
             try {
                 selfSession = getService().HumlaSession().getSessionId();
-            } catch (IllegalStateException e) {
+            } catch (HumlaDisconnectedException | IllegalStateException e) {
                 Log.d(TAG, "exception in onUserStateUpdated: " + e);
                 return;
             }
@@ -128,9 +151,35 @@ public class ChannelFragment extends HumlaServiceFragment implements SharedPrefe
 
         @Override
         public void onVoiceTargetChanged(VoiceTargetMode mode) {
-            configureTargetPanel();
+            if (isAdded()) {
+                configureTargetPanel();
+            }
         }
     };
+
+    private void recordPttFeedbackLatency() {
+        long downTs = mTouchPttDownElapsedMs;
+        mTouchPttDownElapsedMs = 0L;
+        if (downTs <= 0L) {
+            downTs = MumlaActivity.consumeLastPttKeyDownElapsedMs();
+        }
+        if (downTs > 0L && getContext() != null) {
+            long latencyMs = Math.max(0L, SystemClock.elapsedRealtime() - downTs);
+            TelemetryStore.getInstance(getContext()).recordLatencyMs("ptt_ui_feedback_ms", latencyMs);
+        }
+    }
+
+    private void safeTalkKeyUp() {
+        IMumlaService service = getService();
+        if (service == null) {
+            return;
+        }
+        try {
+            service.onTalkKeyUp();
+        } catch (HumlaDisconnectedException | IllegalStateException e) {
+            Log.d(TAG, "safeTalkKeyUp ignored while disconnected: " + e.getMessage());
+        }
+    }
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -141,10 +190,10 @@ public class ChannelFragment extends HumlaServiceFragment implements SharedPrefe
     @Override
     public View onCreateView(LayoutInflater inflater, ViewGroup container, Bundle savedInstanceState) {
         View view = inflater.inflate(R.layout.fragment_channel, container, false);
-        mViewPager = (ViewPager) view.findViewById(R.id.channel_view_pager);
-        mTabStrip = (PagerTabStrip) view.findViewById(R.id.channel_tab_strip);
-        if(mTabStrip != null) {
-            int[] attrs = new int[] { android.R.attr.colorPrimary, android.R.attr.textColorPrimaryInverse };
+        mViewPager = view.findViewById(R.id.channel_view_pager);
+        mTabStrip = view.findViewById(R.id.channel_tab_strip);
+        if (mTabStrip != null && getActivity() != null) {
+            int[] attrs = new int[]{android.R.attr.colorPrimary, android.R.attr.textColorPrimaryInverse};
             TypedArray a = getActivity().obtainStyledAttributes(attrs);
             int titleStripBackground = a.getColor(0, -1);
             int titleStripColor = a.getColor(1, -1);
@@ -157,43 +206,58 @@ public class ChannelFragment extends HumlaServiceFragment implements SharedPrefe
         }
 
         mTalkView = view.findViewById(R.id.pushtotalk_view);
-        mTalkButton = (Button) view.findViewById(R.id.pushtotalk);
-        mTalkButton.setOnTouchListener(new View.OnTouchListener() {
-
-            @Override
-            public boolean onTouch(View v, MotionEvent event) {
-                switch (event.getAction()) {
-                    case MotionEvent.ACTION_DOWN:
-                        if (getService() != null) {
+        mTalkButton = view.findViewById(R.id.pushtotalk);
+        mTalkButton.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    mTouchPttActive = true;
+                    mTouchPttDownElapsedMs = SystemClock.elapsedRealtime();
+                    mUiHandler.removeCallbacks(mPttFeedbackWatchdog);
+                    mUiHandler.postDelayed(mPttFeedbackWatchdog, PTT_FEEDBACK_TIMEOUT_MS);
+                    if (getService() != null) {
+                        try {
                             getService().onTalkKeyDown();
+                        } catch (HumlaDisconnectedException | IllegalStateException e) {
+                            Log.d(TAG, "onTalkKeyDown ignored while disconnected: " + e.getMessage());
                         }
-                        break;
-                    case MotionEvent.ACTION_UP:
-                        if (getService() != null) {
-                            getService().onTalkKeyUp();
-                        }
-                        break;
-                }
-                return true;
+                    }
+                    break;
+                case MotionEvent.ACTION_CANCEL:
+                    if (mTouchPttActive && getContext() != null) {
+                        Log.w(TAG, "Touch PTT received ACTION_CANCEL; releasing talk key to prevent hot-mic");
+                        TelemetryStore.getInstance(getContext()).recordEvent("UI-503", 2, 0);
+                    }
+                    // Fall through to release talk key
+                case MotionEvent.ACTION_UP:
+                    mTouchPttActive = false;
+                    mTouchPttDownElapsedMs = 0L;
+                    mUiHandler.removeCallbacks(mPttFeedbackWatchdog);
+                    if (mTalkButton != null) {
+                        mTalkButton.setPressed(false);
+                    }
+                    safeTalkKeyUp();
+                    break;
             }
+            return true;
         });
         mTargetPanel = view.findViewById(R.id.target_panel);
-        mTargetPanelCancel = (ImageView) view.findViewById(R.id.target_panel_cancel);
-        mTargetPanelCancel.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                if (getService() == null || !getService().isConnected())
-                    return;
-
+        mTargetPanelCancel = view.findViewById(R.id.target_panel_cancel);
+        mTargetPanelCancel.setOnClickListener(v -> {
+            if (getService() == null || !getService().isConnected()) {
+                return;
+            }
+            try {
                 IHumlaSession session = getService().HumlaSession();
                 if (session.getVoiceTargetMode() == VoiceTargetMode.WHISPER) {
                     byte target = session.getVoiceTargetId();
                     session.setVoiceTargetId((byte) 0);
                     session.unregisterWhisperTarget(target);
                 }
+            } catch (HumlaDisconnectedException | IllegalStateException e) {
+                Log.d(TAG, "target cancel ignored while disconnected: " + e.getMessage());
             }
         });
-        mTargetPanelText = (TextView) view.findViewById(R.id.target_panel_warning);
+        mTargetPanelText = view.findViewById(R.id.target_panel_warning);
         configureInput();
         return view;
     }
@@ -202,8 +266,10 @@ public class ChannelFragment extends HumlaServiceFragment implements SharedPrefe
     public void onActivityCreated(Bundle savedInstanceState) {
         super.onActivityCreated(savedInstanceState);
 
-        SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(getActivity());
-        preferences.registerOnSharedPreferenceChangeListener(this);
+        if (getActivity() != null) {
+            SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(getActivity());
+            preferences.registerOnSharedPreferenceChangeListener(this);
+        }
 
         if (mViewPager != null) {
             ChannelFragmentPagerAdapter pagerAdapter = new ChannelFragmentPagerAdapter(getChildFragmentManager());
@@ -219,7 +285,11 @@ public class ChannelFragment extends HumlaServiceFragment implements SharedPrefe
 
     @Override
     public boolean onOptionsItemSelected(MenuItem item) {
-        Settings settings = Settings.getInstance(getActivity());
+        Context ctx = getContext();
+        if (ctx == null) {
+            return super.onOptionsItemSelected(item);
+        }
+        Settings settings = Settings.getInstance(ctx);
         int itemId = item.getItemId();
         if (itemId == R.id.menu_input_voice) {
             settings.setInputMethod(Settings.ARRAY_INPUT_METHOD_VOICE);
@@ -237,18 +307,28 @@ public class ChannelFragment extends HumlaServiceFragment implements SharedPrefe
     @Override
     public void onPause() {
         super.onPause();
-        if (getService() != null && getService().isConnected() &&
-            !Settings.getInstance(getActivity()).isPushToTalkToggle()) {
-            // XXX: This ensures that push to talk is disabled when we pause.
-            // We don't want to leave the talk state active if the fragment is paused while pressed.
-            getService().HumlaSession().setTalkingState(false);
+        mUiHandler.removeCallbacks(mPttFeedbackWatchdog);
+        Context ctx = getContext();
+        boolean wasTouchPtt = mTouchPttActive;
+        mTouchPttActive = false;
+        mTouchPttDownElapsedMs = 0L;
+        if (mTalkButton != null) {
+            mTalkButton.setPressed(false);
+        }
+        if (ctx != null && (wasTouchPtt || !Settings.getInstance(ctx).isPushToTalkToggle())) {
+            // Release talk key via IMumlaService so TOT timers, release tones, and battery hooks stay consistent.
+            safeTalkKeyUp();
         }
     }
 
     @Override
     public void onDestroy() {
-        SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(getActivity());
-        preferences.unregisterOnSharedPreferenceChangeListener(this);
+        mUiHandler.removeCallbacksAndMessages(null);
+        Context ctx = getContext();
+        if (ctx != null) {
+            SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(ctx);
+            preferences.unregisterOnSharedPreferenceChangeListener(this);
+        }
         super.onDestroy();
     }
 
@@ -260,25 +340,31 @@ public class ChannelFragment extends HumlaServiceFragment implements SharedPrefe
     @Override
     public void onServiceBound(IHumlaService service) {
         super.onServiceBound(service);
-        if (service.getConnectionState() == HumlaService.ConnectionState.CONNECTED) {
+        if (isAdded() && service != null && service.getConnectionState() == HumlaService.ConnectionState.CONNECTED) {
             configureTargetPanel();
             configureInput();
         }
     }
 
     private void configureTargetPanel() {
-        if (getService() == null || !getService().isConnected()) {
+        if (!isAdded() || mTargetPanel == null || mTargetPanelText == null
+                || getService() == null || !getService().isConnected()) {
             return;
         }
-
-        IHumlaSession session = getService().HumlaSession();
-        VoiceTargetMode mode = session.getVoiceTargetMode();
-        if (mode == VoiceTargetMode.WHISPER) {
-            WhisperTarget target = session.getWhisperTarget();
-            mTargetPanel.setVisibility(View.VISIBLE);
-            mTargetPanelText.setText(getString(R.string.shout_target, target.getName()));
-        } else {
+        try {
+            IHumlaSession session = getService().HumlaSession();
+            VoiceTargetMode mode = session.getVoiceTargetMode();
+            if (mode == VoiceTargetMode.WHISPER) {
+                WhisperTarget target = session.getWhisperTarget();
+                if (target != null) {
+                    mTargetPanel.setVisibility(View.VISIBLE);
+                    mTargetPanelText.setText(getString(R.string.shout_target, target.getName()));
+                    return;
+                }
+            }
             mTargetPanel.setVisibility(View.GONE);
+        } catch (HumlaDisconnectedException | IllegalStateException e) {
+            Log.d(TAG, "exception in configureTargetPanel: " + e);
         }
     }
 
@@ -287,23 +373,35 @@ public class ChannelFragment extends HumlaServiceFragment implements SharedPrefe
      */
     private boolean isShowingPinnedChannels() {
         return getArguments() != null &&
-               getArguments().getBoolean("pinned");
+                getArguments().getBoolean("pinned");
     }
 
     /**
      * Configures the fragment in accordance with the user's interface preferences.
      */
     private void configureInput() {
-        Settings settings = Settings.getInstance(getActivity());
+        Context ctx = getContext();
+        if (!isAdded() || ctx == null || mTalkButton == null || mTalkView == null) {
+            return;
+        }
+        Settings settings = Settings.getInstance(ctx);
+        DisplayMetrics dm = getResources().getDisplayMetrics();
 
-        int pttHeightPx = settings.getPTTButtonHeight();
-        if (getActivity() != null && DisplayClarityHelper.isClarityModeEnabled(getActivity())) {
-            int screenHeightPx = getResources().getDisplayMetrics().heightPixels;
+        // Preference stores dp (default 150 dp); convert accurately to px before clamping.
+        int pttHeightDp = settings.getPTTButtonHeight();
+        int pttHeightPx = Math.round(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, pttHeightDp, dm));
+        int screenHeightPx = dm.heightPixels;
+
+        if (DisplayClarityHelper.isClarityModeEnabled(ctx)) {
             int maxCompactPttPx = Math.max(24, Math.min(36, (int) (screenHeightPx * 0.16f)));
             pttHeightPx = Math.min(pttHeightPx, maxCompactPttPx);
             mTalkButton.setMinHeight(0);
             mTalkButton.setMinimumHeight(0);
             mTalkButton.setPadding(4, 0, 4, 0);
+        } else {
+            int maxScreenPttPx = Math.max(48, (int) (screenHeightPx * 0.35f));
+            pttHeightPx = Math.min(pttHeightPx, maxScreenPttPx);
         }
 
         ViewGroup.LayoutParams params = mTalkButton.getLayoutParams();
@@ -315,7 +413,7 @@ public class ChannelFragment extends HumlaServiceFragment implements SharedPrefe
             IUser self = null;
             try {
                 self = getService().HumlaSession().getSessionUser();
-            } catch (HumlaDisconnectedException|IllegalStateException e) {
+            } catch (HumlaDisconnectedException | IllegalStateException e) {
                 Log.d(TAG, "exception in configureInput: " + e);
             }
             muted = self == null || self.isMuted() || self.isSuppressed() || self.isSelfMuted();
@@ -328,16 +426,22 @@ public class ChannelFragment extends HumlaServiceFragment implements SharedPrefe
     }
 
     private void setTalkButtonHidden(final boolean hidden) {
-        mTalkView.setVisibility(hidden ? View.GONE : View.VISIBLE);
+        if (mTalkView != null) {
+            mTalkView.setVisibility(hidden ? View.GONE : View.VISIBLE);
+        }
         mTalkButtonHidden = hidden;
     }
 
     @Override
     public void onSharedPreferenceChanged(SharedPreferences sharedPreferences, String key) {
-        if(Settings.PREF_INPUT_METHOD.equals(key)
-            || Settings.PREF_PUSH_BUTTON_HIDE_KEY.equals(key)
-            || Settings.PREF_PTT_BUTTON_HEIGHT.equals(key))
+        if (!isAdded()) {
+            return;
+        }
+        if (Settings.PREF_INPUT_METHOD.equals(key)
+                || Settings.PREF_PUSH_BUTTON_HIDE_KEY.equals(key)
+                || Settings.PREF_PTT_BUTTON_HEIGHT.equals(key)) {
             configureInput();
+        }
     }
 
     @Override
@@ -348,8 +452,9 @@ public class ChannelFragment extends HumlaServiceFragment implements SharedPrefe
     @Override
     public void setChatTarget(ChatTarget target) {
         mChatTarget = target;
-        for(OnChatTargetSelectedListener listener : mChatTargetListeners)
+        for (OnChatTargetSelectedListener listener : mChatTargetListeners) {
             listener.onChatTargetSelected(target);
+        }
     }
 
     @Override
@@ -365,7 +470,7 @@ public class ChannelFragment extends HumlaServiceFragment implements SharedPrefe
     private class ChannelFragmentPagerAdapter extends FragmentPagerAdapter {
 
         public ChannelFragmentPagerAdapter(FragmentManager fm) {
-            super(fm);
+            super(fm, BEHAVIOR_RESUME_ONLY_CURRENT_FRAGMENT);
         }
 
         @Override

@@ -18,15 +18,16 @@
 package se.lublin.mumla.channel;
 
 import android.content.Context;
-import android.content.res.Resources;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.Drawable.ConstantState;
 import android.os.RemoteException;
 import android.util.DisplayMetrics;
 import android.util.Log;
+import android.util.LruCache;
 import android.util.TypedValue;
 import android.view.LayoutInflater;
 import android.view.View;
@@ -35,12 +36,15 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import androidx.annotation.NonNull;
+import androidx.core.content.ContextCompat;
+import androidx.core.content.res.ResourcesCompat;
 import androidx.fragment.app.FragmentManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
-import java.util.LinkedList;
 import java.util.List;
 
 import se.lublin.humla.HumlaService;
@@ -52,6 +56,7 @@ import se.lublin.humla.model.Server;
 import se.lublin.humla.model.TalkState;
 import se.lublin.humla.util.HumlaDisconnectedException;
 import se.lublin.mumla.R;
+import se.lublin.mumla.app.UiBackgroundExecutor;
 import se.lublin.mumla.db.MumlaDatabase;
 import se.lublin.mumla.drawable.CircleDrawable;
 import se.lublin.mumla.service.MumlaService;
@@ -66,21 +71,46 @@ public class ChannelListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
     // Set particular bits to make the integer-based model item ids unique.
     public static final long CHANNEL_ID_MASK = (0x1L << 32);
     public static final long USER_ID_MASK = (0x1L << 33);
+    private static final int AVATAR_CACHE_ENTRIES = 16;
+    private static final int MAX_AVATAR_DIM_PX = 96;
 
-    private Context mContext;
+    private final Context mContext;
     private IHumlaService mService;
-    private MumlaDatabase mDatabase;
+    private final MumlaDatabase mDatabase;
     private List<Integer> mRootChannels;
-    private List<Node> mNodes;
+    private final List<Node> mNodes;
     /**
      * A mapping of user-set channel expansions.
      * If a key is not mapped, default to hiding empty channels.
      */
-    private HashMap<Integer, Boolean> mExpandedChannels;
+    private final HashMap<Integer, Boolean> mExpandedChannels;
     private OnUserClickListener mUserClickListener;
     private OnChannelClickListener mChannelClickListener;
     private boolean mShowChannelUserCount;
     private final FragmentManager mFragmentManager;
+
+    // Cached display clarity settings and drawables to avoid per-bind SharedPreferences / resource lookups
+    private final boolean mClarityModeEnabled;
+    private final Typeface mCubicTypeface;
+    private final float mChannelIndentPx;
+    private final Drawable mDrawableSelfDeafened;
+    private final Drawable mDrawableDeafened;
+    private final Drawable mDrawableSelfMuted;
+    private final Drawable mDrawableMuted;
+    private final Drawable mDrawableSuppressed;
+    private final Drawable mDrawableTalkingOn;
+    private final Drawable mDrawableTalkingOff;
+    private final LruCache<Integer, CachedAvatar> mAvatarCache = new LruCache<>(AVATAR_CACHE_ENTRIES);
+
+    private static final class CachedAvatar {
+        final int textureHash;
+        final Drawable drawable;
+
+        CachedAvatar(int textureHash, Drawable drawable) {
+            this.textureHash = textureHash;
+            this.drawable = drawable;
+        }
+    }
 
     public ChannelListAdapter(Context context, IHumlaService service, MumlaDatabase database,
                               FragmentManager fragmentManager, boolean showPinnedOnly,
@@ -92,61 +122,91 @@ public class ChannelListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
         mFragmentManager = fragmentManager;
         mShowChannelUserCount = showChannelUserCount;
 
-        mRootChannels = new ArrayList<Integer>();
-        if(showPinnedOnly) {
+        mClarityModeEnabled = DisplayClarityHelper.isClarityModeEnabled(context);
+        Typeface cubic = null;
+        if (mClarityModeEnabled) {
+            try {
+                cubic = ResourcesCompat.getFont(context, R.font.cubic_11);
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to load cached Cubic-11 font", e);
+            }
+        }
+        mCubicTypeface = cubic;
+        DisplayMetrics metrics = context.getResources().getDisplayMetrics();
+        mChannelIndentPx = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, DisplayClarityHelper.getChannelIndentDp(context), metrics);
+
+        mDrawableSelfDeafened = ContextCompat.getDrawable(context, R.drawable.outline_circle_deafened);
+        mDrawableDeafened = ContextCompat.getDrawable(context, R.drawable.outline_circle_server_deafened);
+        mDrawableSelfMuted = ContextCompat.getDrawable(context, R.drawable.outline_circle_muted);
+        mDrawableMuted = ContextCompat.getDrawable(context, R.drawable.outline_circle_server_muted);
+        mDrawableSuppressed = ContextCompat.getDrawable(context, R.drawable.outline_circle_suppressed);
+        mDrawableTalkingOn = ContextCompat.getDrawable(context, R.drawable.outline_circle_talking_on);
+        mDrawableTalkingOff = ContextCompat.getDrawable(context, R.drawable.outline_circle_talking_off);
+
+        mRootChannels = new ArrayList<>();
+        if (showPinnedOnly && mService != null && mService.getTargetServer() != null) {
             mRootChannels = mDatabase.getPinnedChannels(mService.getTargetServer().getId());
         } else {
             mRootChannels.add(0);
         }
 
-        // Construct channel tree
-        mNodes = new LinkedList<Node>();
-        mExpandedChannels = new HashMap<Integer, Boolean>();
+        // Use ArrayList for O(1) random access in onBindViewHolder / getItemId / getItemViewType
+        mNodes = new ArrayList<>();
+        mExpandedChannels = new HashMap<>();
         updateChannels();
     }
 
+    private void applyCachedTypefaceStyle(TextView textView, int style) {
+        if (mClarityModeEnabled) {
+            if (mCubicTypeface != null) {
+                textView.setTypeface(mCubicTypeface, style);
+            } else {
+                textView.setTypeface(textView.getTypeface(), style);
+            }
+            boolean wantBold = (style & Typeface.BOLD) != 0;
+            textView.setPaintFlags(wantBold
+                    ? (textView.getPaintFlags() | Paint.FAKE_BOLD_TEXT_FLAG)
+                    : (textView.getPaintFlags() & ~Paint.FAKE_BOLD_TEXT_FLAG));
+            return;
+        }
+        textView.setTypeface(null, style);
+    }
+
+    @NonNull
     @Override
-    public RecyclerView.ViewHolder onCreateViewHolder(ViewGroup viewGroup, int viewType) {
-        LayoutInflater inflater = (LayoutInflater)
-                mContext.getSystemService(Context.LAYOUT_INFLATER_SERVICE);
+    public RecyclerView.ViewHolder onCreateViewHolder(@NonNull ViewGroup viewGroup, int viewType) {
+        LayoutInflater inflater = LayoutInflater.from(mContext);
         View view = inflater.inflate(viewType, viewGroup, false);
         if (viewType == R.layout.channel_row) {
             return new ChannelViewHolder(view);
         } else if (viewType == R.layout.channel_user_row) {
             return new UserViewHolder(view);
         }
-        return null;
+        throw new IllegalArgumentException("Unknown viewType: " + viewType);
     }
 
     @Override
-    public void onBindViewHolder(RecyclerView.ViewHolder viewHolder, int position) {
+    public void onBindViewHolder(@NonNull RecyclerView.ViewHolder viewHolder, int position) {
         final Node node = mNodes.get(position);
         if (node.isChannel()) {
             final IChannel channel = node.getChannel();
             final ChannelViewHolder cvh = (ChannelViewHolder) viewHolder;
-            cvh.itemView.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    if (mChannelClickListener != null) {
-                        mChannelClickListener.onChannelClick(channel);
-                    }
+            cvh.itemView.setOnClickListener(v -> {
+                if (mChannelClickListener != null) {
+                    mChannelClickListener.onChannelClick(channel);
                 }
             });
 
-            final boolean expandUsable = channel.getSubchannels().size() > 0 ||
+            final boolean expandUsable = !channel.getSubchannels().isEmpty() ||
                     channel.getSubchannelUserCount() > 0;
             cvh.mChannelExpandToggle.setImageResource(node.isExpanded() ?
                     R.drawable.ic_action_expanded : R.drawable.ic_action_collapsed);
-            cvh.mChannelExpandToggle.setOnClickListener(new View.OnClickListener() {
-
-                @Override
-                public void onClick(View v) {
-                    mExpandedChannels.put(channel.getId(), !node.isExpanded());
-                    updateChannels(); // FIXME: very inefficient.
-                    notifyDataSetChanged();
-                }
+            cvh.mChannelExpandToggle.setOnClickListener(v -> {
+                mExpandedChannels.put(channel.getId(), !node.isExpanded());
+                updateChannels();
+                notifyDataSetChanged();
             });
-            // Dim channel expand toggle when no subchannels exist
             cvh.mChannelExpandToggle.setEnabled(expandUsable);
             cvh.mChannelExpandToggle.setVisibility(expandUsable ? View.VISIBLE : View.INVISIBLE);
 
@@ -154,128 +214,103 @@ public class ChannelListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
 
             int nameTypeface = Typeface.NORMAL;
             if (mService != null && mService.isConnected()) {
-                IHumlaSession session = mService.HumlaSession();
                 IChannel ourChan = null;
                 try {
-                    ourChan = session.getSessionChannel();
-                } catch(IllegalStateException e) {
+                    ourChan = mService.HumlaSession().getSessionChannel();
+                } catch (HumlaDisconnectedException | IllegalStateException e) {
                     Log.d(TAG, "exception in onBindViewHolder: " + e);
                 }
                 if (ourChan != null) {
                     if (channel.equals(ourChan)) {
                         nameTypeface |= Typeface.BOLD;
-                        // Always italicize our current channel if it has a link.
-                        if (channel.getLinks().size() > 0) {
+                        if (!channel.getLinks().isEmpty()) {
                             nameTypeface |= Typeface.ITALIC;
                         }
                     }
-                    // Italicize channels in a link with our current channel.
                     if (channel.getLinks().contains(ourChan)) {
                         nameTypeface |= Typeface.ITALIC;
                     }
                 }
             }
-            DisplayClarityHelper.applyTypefaceStyle(cvh.mChannelName, nameTypeface);
+            applyCachedTypefaceStyle(cvh.mChannelName, nameTypeface);
 
             if (mShowChannelUserCount) {
                 cvh.mChannelUserCount.setVisibility(View.VISIBLE);
                 int userCount = channel.getSubchannelUserCount();
-                cvh.mChannelUserCount.setText(String.format("%d", userCount));
+                cvh.mChannelUserCount.setText(String.valueOf(userCount));
             } else {
                 cvh.mChannelUserCount.setVisibility(View.GONE);
             }
 
-            // Pad the view depending on channel's nested level.
-            DisplayMetrics metrics = mContext.getResources().getDisplayMetrics();
-            float margin = node.getDepth() * TypedValue.applyDimension(
-                    TypedValue.COMPLEX_UNIT_DIP, DisplayClarityHelper.getChannelIndentDp(mContext), metrics);
+            float margin = node.getDepth() * mChannelIndentPx;
             cvh.mChannelHolder.setPadding((int) margin,
                     cvh.mChannelHolder.getPaddingTop(),
                     cvh.mChannelHolder.getPaddingRight(),
                     cvh.mChannelHolder.getPaddingBottom());
 
-            cvh.mJoinButton.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    if (mService != null && mService.isConnected()) {
+            cvh.mJoinButton.setOnClickListener(v -> {
+                if (mService != null && mService.isConnected()) {
+                    try {
+                        ChannelListFragment.markChannelJoinRequested(channel.getId());
                         mService.HumlaSession().joinChannel(channel.getId());
+                    } catch (HumlaDisconnectedException | IllegalStateException e) {
+                        Log.d(TAG, "joinChannel ignored while disconnected: " + e);
                     }
                 }
             });
 
-            cvh.mMoreButton.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    ChannelMenu menu = new ChannelMenu(mContext, channel, mService, mDatabase, mFragmentManager);
-                    menu.showPopup(v);
-                }
+            cvh.mMoreButton.setOnClickListener(v -> {
+                ChannelMenu menu = new ChannelMenu(mContext, channel, mService, mDatabase, mFragmentManager);
+                menu.showPopup(v);
             });
 
-            cvh.itemView.setOnLongClickListener(new View.OnLongClickListener() {
-                @Override
-                public boolean onLongClick(View v) {
-                    cvh.mMoreButton.performClick();
-                    return true;
-                }
+            cvh.itemView.setOnLongClickListener(v -> {
+                cvh.mMoreButton.performClick();
+                return true;
             });
         } else if (node.isUser()) {
             final IUser user = node.getUser();
             final UserViewHolder uvh = (UserViewHolder) viewHolder;
-            uvh.itemView.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    if (mUserClickListener != null) {
-                        mUserClickListener.onUserClick(user);
-                    }
+            uvh.itemView.setOnClickListener(v -> {
+                if (mUserClickListener != null) {
+                    mUserClickListener.onUserClick(user);
                 }
             });
 
             uvh.mUserName.setText(user.getName());
 
-            final int typefaceStyle;
-
             int selfSession = -1;
             try {
-                if (mService != null) {
+                if (mService != null && mService.isConnected()) {
                     selfSession = mService.HumlaSession().getSessionId();
                 }
-            } catch (HumlaDisconnectedException|IllegalStateException e) {
+            } catch (HumlaDisconnectedException | IllegalStateException e) {
                 Log.d(TAG, "exception in onBindViewHolder: " + e);
             }
 
-            if (mService != null && mService.isConnected() && user.getSession() == selfSession) {
-                typefaceStyle = Typeface.BOLD;
-            } else {
-                typefaceStyle = Typeface.NORMAL;
-            }
-            DisplayClarityHelper.applyTypefaceStyle(uvh.mUserName, typefaceStyle);
+            int typefaceStyle = (mService != null && mService.isConnected() && user.getSession() == selfSession)
+                    ? Typeface.BOLD : Typeface.NORMAL;
+            applyCachedTypefaceStyle(uvh.mUserName, typefaceStyle);
 
             uvh.mUserTalkHighlight.setImageDrawable(getTalkStateDrawable(user));
 
-            // Pad the view depending on channel's nested level.
-            DisplayMetrics metrics = mContext.getResources().getDisplayMetrics();
-            float margin = (node.getDepth() + 1) * TypedValue.applyDimension(
-                    TypedValue.COMPLEX_UNIT_DIP, DisplayClarityHelper.getChannelIndentDp(mContext), metrics);
+            float margin = (node.getDepth() + 1) * mChannelIndentPx;
             uvh.mUserHolder.setPadding((int) margin,
                     uvh.mUserHolder.getPaddingTop(),
                     uvh.mUserHolder.getPaddingRight(),
                     uvh.mUserHolder.getPaddingBottom());
 
-            uvh.mMoreButton.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
+            uvh.mMoreButton.setOnClickListener(v -> {
+                if (mService instanceof MumlaService) {
                     UserMenu menu = new UserMenu(mContext, user, (MumlaService) mService,
                             mFragmentManager, ChannelListAdapter.this);
                     menu.showPopup(v);
                 }
             });
 
-            uvh.itemView.setOnLongClickListener(new View.OnLongClickListener() {
-                @Override
-                public boolean onLongClick(View v) {
-                    uvh.mMoreButton.performClick();
-                    return true;
-                }
+            uvh.itemView.setOnLongClickListener(v -> {
+                uvh.mMoreButton.performClick();
+                return true;
             });
         }
     }
@@ -300,11 +335,12 @@ public class ChannelListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
     @Override
     public long getItemId(int position) {
         try {
-            return mNodes.get(position).getId();
+            Long id = mNodes.get(position).getId();
+            return id != null ? id : -1L;
         } catch (RemoteException e) {
-            e.printStackTrace();
+            Log.w(TAG, "getItemId failed", e);
         }
-        return -1;
+        return -1L;
     }
 
     /**
@@ -316,16 +352,16 @@ public class ChannelListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
             return;
         }
 
-        IHumlaSession session = mService.HumlaSession();
         mNodes.clear();
         try {
+            IHumlaSession session = mService.HumlaSession();
             for (int cid : mRootChannels) {
                 IChannel channel = session.getChannel(cid);
                 if (channel != null) {
                     constructNodes(null, channel, 0, mNodes);
                 }
             }
-        } catch (IllegalStateException e) {
+        } catch (HumlaDisconnectedException | IllegalStateException e) {
             Log.d(TAG, "exception in updateChannels: " + e);
         }
     }
@@ -336,47 +372,83 @@ public class ChannelListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
      * @param view The view containing this adapter.
      */
     public void updateUserStates(IUser user, RecyclerView view) {
+        if (user == null || view == null) {
+            return;
+        }
         long itemId = user.getSession() | USER_ID_MASK;
-        UserViewHolder uvh = (UserViewHolder) view.findViewHolderForItemId(itemId);
-        if (uvh != null) {
+        RecyclerView.ViewHolder holder = view.findViewHolderForItemId(itemId);
+        if (holder instanceof UserViewHolder) {
+            UserViewHolder uvh = (UserViewHolder) holder;
             Drawable newState = getTalkStateDrawable(user);
-            ConstantState state = uvh.mUserTalkHighlight.getDrawable().getCurrent().getConstantState();
-            if (state != null && !state.equals(newState.getConstantState())) {
+            Drawable current = uvh.mUserTalkHighlight.getDrawable();
+            if (current == null) {
+                uvh.mUserTalkHighlight.setImageDrawable(newState);
+                return;
+            }
+            ConstantState curState = current.getCurrent().getConstantState();
+            ConstantState newConstState = newState != null ? newState.getConstantState() : null;
+            if (curState == null || !curState.equals(newConstState)) {
                 uvh.mUserTalkHighlight.setImageDrawable(newState);
             }
         }
     }
 
     private Drawable getTalkStateDrawable(IUser user) {
-        Resources resources = mContext.getResources();
         if (user.isSelfDeafened()) {
-            return resources.getDrawable(R.drawable.outline_circle_deafened);
+            return mDrawableSelfDeafened;
         } else if (user.isDeafened()) {
-            return resources.getDrawable(R.drawable.outline_circle_server_deafened);
+            return mDrawableDeafened;
         } else if (user.isSelfMuted()) {
-            return resources.getDrawable(R.drawable.outline_circle_muted);
+            return mDrawableSelfMuted;
         } else if (user.isMuted()) {
-            return resources.getDrawable(R.drawable.outline_circle_server_muted);
+            return mDrawableMuted;
         } else if (user.isSuppressed()) {
-            return resources.getDrawable(R.drawable.outline_circle_suppressed);
+            return mDrawableSuppressed;
         } else if (user.getTalkState() == TalkState.TALKING
                 || user.getTalkState() == TalkState.SHOUTING
                 || user.getTalkState() == TalkState.WHISPERING) {
-            // TODO whisper and shouting?
-            return resources.getDrawable(R.drawable.outline_circle_talking_on);
+            return mDrawableTalkingOn;
         } else {
-            // Passive drawables
-            if (user.getTexture() != null) {
-                // FIXME: cache bitmaps
-                Bitmap bitmap = BitmapFactory.decodeByteArray(user.getTexture(), 0, user.getTexture().length);
-                // yes, decoding can fail
-                if (bitmap != null) {
-                    return new CircleDrawable(mContext.getResources(), bitmap);
+            byte[] texture = user.getTexture();
+            if (texture != null && texture.length > 0) {
+                Drawable avatar = getOrDecodeAvatar(user.getSession(), texture);
+                if (avatar != null) {
+                    return avatar;
                 }
             }
         }
-        // "default" symbol, used also if bitmap decoding fails
-        return resources.getDrawable(R.drawable.outline_circle_talking_off);
+        return mDrawableTalkingOff;
+    }
+
+    private Drawable getOrDecodeAvatar(int sessionId, byte[] texture) {
+        int hash = Arrays.hashCode(texture);
+        CachedAvatar cached = mAvatarCache.get(sessionId);
+        if (cached != null && cached.textureHash == hash) {
+            return cached.drawable;
+        }
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(texture, 0, texture.length, bounds);
+
+            int sampleSize = 1;
+            int maxDim = Math.max(bounds.outWidth, bounds.outHeight);
+            while (maxDim / sampleSize > MAX_AVATAR_DIM_PX * 2) {
+                sampleSize *= 2;
+            }
+
+            BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
+            decodeOpts.inSampleSize = sampleSize;
+            Bitmap bitmap = BitmapFactory.decodeByteArray(texture, 0, texture.length, decodeOpts);
+            if (bitmap != null) {
+                Drawable drawable = new CircleDrawable(mContext.getResources(), bitmap);
+                mAvatarCache.put(sessionId, new CachedAvatar(hash, drawable));
+                return drawable;
+            }
+        } catch (OutOfMemoryError | Exception e) {
+            Log.w(TAG, "Avatar decode failed for session " + sessionId, e);
+        }
+        return null;
     }
 
     public int getUserPosition(int session) {
@@ -384,11 +456,12 @@ public class ChannelListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
         for (int i = 0; i < mNodes.size(); i++) {
             Node node = mNodes.get(i);
             try {
-                if (node.getId() == itemId) {
+                Long id = node.getId();
+                if (id != null && id == itemId) {
                     return i;
                 }
             } catch (RemoteException e) {
-                e.printStackTrace();
+                Log.w(TAG, "getUserPosition failed", e);
             }
         }
         return -1;
@@ -399,11 +472,12 @@ public class ChannelListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
         for (int i = 0; i < mNodes.size(); i++) {
             Node node = mNodes.get(i);
             try {
-                if (node.getId() == itemId) {
+                Long id = node.getId();
+                if (id != null && id == itemId) {
                     return i;
                 }
             } catch (RemoteException e) {
-                e.printStackTrace();
+                Log.w(TAG, "getChannelPosition failed", e);
             }
         }
         return -1;
@@ -425,13 +499,6 @@ public class ChannelListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
         notifyDataSetChanged();
     }
 
-    /**
-     * Recursively creates a list of {@link Node}s representing the channel hierarchy.
-     * @param parent The parent node to propagate under.
-     * @param channel The parent channel.
-     * @param depth The current depth of the subtree.
-     * @param nodes An accumulator to store generated nodes into.
-     */
     private void constructNodes(Node parent, IChannel channel, int depth,
                                 List<Node> nodes) {
         Node channelNode = new Node(parent, depth, channel);
@@ -455,13 +522,9 @@ public class ChannelListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
         }
     }
 
-    /**
-     * Changes the service backing the adapter. Updates the list as well.
-     * @param service The new service to retrieve channels from.
-     */
     public void setService(IHumlaService service) {
         mService = service;
-        if (service.getConnectionState() == HumlaService.ConnectionState.CONNECTED) {
+        if (service != null && service.getConnectionState() == HumlaService.ConnectionState.CONNECTED) {
             updateChannels();
             notifyDataSetChanged();
         }
@@ -471,72 +534,73 @@ public class ChannelListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
     public void onLocalUserStateUpdated(final IUser user) {
         notifyDataSetChanged();
 
-        // Add or remove registered user from local mute history
+        if (mService == null || user == null) {
+            return;
+        }
         final Server server = mService.getTargetServer();
-
-        if (user.getUserId() >= 0 && server.isSaved()) {
-            new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    if (user.isLocalMuted()) {
-                        mDatabase.addLocalMutedUser(server.getId(), user.getUserId());
+        if (server != null && user.getUserId() >= 0 && server.isSaved()) {
+            final long serverId = server.getId();
+            final int userId = user.getUserId();
+            final boolean localMuted = user.isLocalMuted();
+            final boolean localIgnored = user.isLocalIgnored();
+            UiBackgroundExecutor.execute(() -> {
+                try {
+                    if (localMuted) {
+                        mDatabase.addLocalMutedUser(serverId, userId);
                     } else {
-                        mDatabase.removeLocalMutedUser(server.getId(), user.getUserId());
+                        mDatabase.removeLocalMutedUser(serverId, userId);
                     }
-                    if (user.isLocalIgnored()) {
-                        mDatabase.addLocalIgnoredUser(server.getId(), user.getUserId());
+                    if (localIgnored) {
+                        mDatabase.addLocalIgnoredUser(serverId, userId);
                     } else {
-                        mDatabase.removeLocalIgnoredUser(server.getId(), user.getUserId());
+                        mDatabase.removeLocalIgnoredUser(serverId, userId);
                     }
+                } catch (Exception e) {
+                    Log.w(TAG, "Failed to persist local mute/ignore state", e);
                 }
-            }).start();
+            });
         }
     }
 
     private static class UserViewHolder extends RecyclerView.ViewHolder {
-        public LinearLayout mUserHolder;
-        public TextView mUserName;
-//        public ImageView mUserAvatar;
-        public ImageView mUserTalkHighlight;
-        public ImageView mMoreButton;
+        public final LinearLayout mUserHolder;
+        public final TextView mUserName;
+        public final ImageView mUserTalkHighlight;
+        public final ImageView mMoreButton;
 
         public UserViewHolder(View itemView) {
             super(itemView);
-            mUserHolder = (LinearLayout) itemView.findViewById(R.id.user_row_title);
-            mUserTalkHighlight = (ImageView) itemView.findViewById(R.id.user_row_talk_highlight);
-            mUserName = (TextView) itemView.findViewById(R.id.user_row_name);
-            mMoreButton = (ImageView) itemView.findViewById(R.id.user_row_more);
+            mUserHolder = itemView.findViewById(R.id.user_row_title);
+            mUserTalkHighlight = itemView.findViewById(R.id.user_row_talk_highlight);
+            mUserName = itemView.findViewById(R.id.user_row_name);
+            mMoreButton = itemView.findViewById(R.id.user_row_more);
         }
     }
 
     private static class ChannelViewHolder extends RecyclerView.ViewHolder {
-        public LinearLayout mChannelHolder;
-        public ImageView mChannelExpandToggle;
-        public TextView mChannelName;
-        public TextView mChannelUserCount;
-        public ImageView mJoinButton;
-        public ImageView mMoreButton;
+        public final LinearLayout mChannelHolder;
+        public final ImageView mChannelExpandToggle;
+        public final TextView mChannelName;
+        public final TextView mChannelUserCount;
+        public final ImageView mJoinButton;
+        public final ImageView mMoreButton;
 
         public ChannelViewHolder(View itemView) {
             super(itemView);
-            mChannelHolder = (LinearLayout) itemView.findViewById(R.id.channel_row_title);
-            mChannelExpandToggle = (ImageView) itemView.findViewById(R.id.channel_row_expand);
-            mChannelName = (TextView) itemView.findViewById(R.id.channel_row_name);
-            mChannelUserCount = (TextView) itemView.findViewById(R.id.channel_row_count);
-            mJoinButton = (ImageView) itemView.findViewById(R.id.channel_row_join);
-            mMoreButton = (ImageView) itemView.findViewById(R.id.channel_row_more);
+            mChannelHolder = itemView.findViewById(R.id.channel_row_title);
+            mChannelExpandToggle = itemView.findViewById(R.id.channel_row_expand);
+            mChannelName = itemView.findViewById(R.id.channel_row_name);
+            mChannelUserCount = itemView.findViewById(R.id.channel_row_count);
+            mJoinButton = itemView.findViewById(R.id.channel_row_join);
+            mMoreButton = itemView.findViewById(R.id.channel_row_more);
         }
     }
 
-    /**
-     * An arbitrary node in the channel-user hierarchy.
-     * Can be either a channel or user.
-     */
     private static class Node {
-        private Node mParent;
+        private final Node mParent;
         private IChannel mChannel;
         private IUser mUser;
-        private int mDepth;
+        private final int mDepth;
         private boolean mExpanded;
 
         public Node(Node parent, int depth, IChannel channel) {
@@ -573,7 +637,6 @@ public class ChannelListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHo
         }
 
         public Long getId() throws RemoteException {
-            // Apply flags to differentiate integer-length identifiers
             if (isChannel()) {
                 return CHANNEL_ID_MASK | mChannel.getId();
             } else if (isUser()) {

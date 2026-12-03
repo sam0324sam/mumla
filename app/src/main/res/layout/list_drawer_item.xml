@@ -33,7 +33,8 @@
 
     <TextView
             android:layout_width="wrap_content"
-            android:layout_height="32dp"
+            android:layout_height="wrap_content"
+            android:minHeight="32dp"
             android:text="@string/action_settings"
             android:id="@+id/drawer_item_title"
             android:gravity="center_vertical"

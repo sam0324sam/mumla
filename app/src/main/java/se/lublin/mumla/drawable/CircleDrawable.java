@@ -31,23 +31,31 @@ import android.graphics.Shader;
 import android.graphics.drawable.Drawable;
 import android.util.TypedValue;
 
+import androidx.annotation.NonNull;
+
 import se.lublin.mumla.R;
 
 /**
  * A drawable containing a circular bitmap in the style of @drawable/outline_circle_talking_off.
- * Created by andrew on 19/10/14.
+ * Reuses RectF and Matrix instances to avoid per-frame allocations under Skia software rendering.
  */
 public class CircleDrawable extends Drawable {
     public static final int STROKE_WIDTH_DP = 1;
-    private Resources mResources;
-    private Bitmap mBitmap;
-    private Paint mPaint;
-    private Paint mStrokePaint;
-    private ConstantState mConstantState;
+    private final Resources mResources;
+    private final Bitmap mBitmap;
+    private final Paint mPaint;
+    private final Paint mStrokePaint;
+    private final CircleConstantState mConstantState;
+
+    private final RectF mBitmapRect = new RectF();
+    private final RectF mBoundsRect = new RectF();
+    private final RectF mStrokeRect = new RectF();
+    private final Matrix mShaderMatrix = new Matrix();
 
     public CircleDrawable(Resources resources, Bitmap bitmap) {
         mResources = resources;
         mBitmap = bitmap;
+        mBitmapRect.set(0, 0, bitmap.getWidth(), bitmap.getHeight());
 
         mPaint = new Paint();
         mPaint.setShader(new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
@@ -63,58 +71,83 @@ public class CircleDrawable extends Drawable {
         mStrokePaint.setStrokeWidth(strokeWidth);
         mStrokePaint.setStyle(Paint.Style.STROKE);
 
-        mConstantState = new ConstantState() {
-            @Override
-            public Drawable newDrawable() {
-                return new CircleDrawable(mResources, mBitmap);
-            }
-
-            @Override
-            public int getChangingConfigurations() {
-                return 0;
-            }
-        };
+        mConstantState = new CircleConstantState(mResources, mBitmap);
     }
 
     @Override
     protected void onBoundsChange(Rect bounds) {
         super.onBoundsChange(bounds);
 
-        RectF bitmapRect = new RectF(0, 0, mBitmap.getWidth(), mBitmap.getHeight());
-        Matrix matrix = new Matrix();
-        matrix.setRectToRect(bitmapRect, new RectF(bounds), Matrix.ScaleToFit.CENTER);
-        mPaint.getShader().setLocalMatrix(matrix);
+        mBoundsRect.set(bounds);
+        mStrokeRect.set(bounds);
+        float halfStroke = mStrokePaint.getStrokeWidth() / 2f;
+        mStrokeRect.inset(halfStroke, halfStroke);
+
+        mShaderMatrix.setRectToRect(mBitmapRect, mBoundsRect, Matrix.ScaleToFit.CENTER);
+        mPaint.getShader().setLocalMatrix(mShaderMatrix);
     }
 
     @Override
-    public void draw(Canvas canvas) {
-        RectF imageRect = new RectF(getBounds());
-        RectF strokeRect = new RectF(getBounds());
-        // Default stroke drawing is both inset and outset.
-        strokeRect.inset(mStrokePaint.getStrokeWidth()/2,
-                         mStrokePaint.getStrokeWidth()/2);
-
-        canvas.drawOval(imageRect, mPaint);
-        canvas.drawOval(strokeRect, mStrokePaint);
+    public void draw(@NonNull Canvas canvas) {
+        if (mBoundsRect.isEmpty()) {
+            onBoundsChange(getBounds());
+        }
+        canvas.drawOval(mBoundsRect, mPaint);
+        canvas.drawOval(mStrokeRect, mStrokePaint);
     }
 
     @Override
     public void setAlpha(int alpha) {
-
+        mPaint.setAlpha(alpha);
+        mStrokePaint.setAlpha(alpha);
     }
 
     @Override
     public void setColorFilter(ColorFilter cf) {
-
+        mPaint.setColorFilter(cf);
     }
 
     @Override
     public int getOpacity() {
-        return PixelFormat.UNKNOWN;
+        return PixelFormat.TRANSLUCENT;
     }
 
     @Override
     public ConstantState getConstantState() {
         return mConstantState;
+    }
+
+    private static final class CircleConstantState extends ConstantState {
+        private final Resources mResources;
+        private final Bitmap mBitmap;
+
+        CircleConstantState(Resources resources, Bitmap bitmap) {
+            mResources = resources;
+            mBitmap = bitmap;
+        }
+
+        @NonNull
+        @Override
+        public Drawable newDrawable() {
+            return new CircleDrawable(mResources, mBitmap);
+        }
+
+        @Override
+        public int getChangingConfigurations() {
+            return 0;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof CircleConstantState)) return false;
+            CircleConstantState that = (CircleConstantState) o;
+            return mBitmap == that.mBitmap;
+        }
+
+        @Override
+        public int hashCode() {
+            return System.identityHashCode(mBitmap);
+        }
     }
 }

@@ -19,27 +19,37 @@ package se.lublin.mumla.preference;
 
 import android.os.Bundle;
 
-import androidx.appcompat.app.AppCompatActivity;
+import androidx.appcompat.app.AlertDialog;
 
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 
 import se.lublin.mumla.R;
 import se.lublin.mumla.Settings;
+import se.lublin.mumla.app.BaseClarityActivity;
 import se.lublin.mumla.db.DatabaseCertificate;
 
 /**
  * Created by andrew on 12/01/16.
  */
-public class CertificateGenerateActivity extends AppCompatActivity {
+public class CertificateGenerateActivity extends BaseClarityActivity {
+    private MumlaCertificateGenerateTask mTask;
+    private AlertDialog mCompletionDialog;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        MumlaCertificateGenerateTask task = new MumlaCertificateGenerateTask(this) {
+        if (savedInstanceState != null) {
+            return;
+        }
+
+        mTask = new MumlaCertificateGenerateTask(this) {
             @Override
             protected void onPostExecute(DatabaseCertificate result) {
                 super.onPostExecute(result);
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
                 if (result == null) {
                     finish();
                     return;
@@ -50,15 +60,31 @@ public class CertificateGenerateActivity extends AppCompatActivity {
                 showCompletionDialog(result);
             }
         };
-        task.execute();
+        mTask.execute();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (mTask != null) {
+            mTask.dismissDialogSafely();
+            mTask = null;
+        }
+        if (mCompletionDialog != null && mCompletionDialog.isShowing()) {
+            mCompletionDialog.setOnDismissListener(null);
+            mCompletionDialog.dismiss();
+        }
+        mCompletionDialog = null;
+        super.onDestroy();
     }
 
     private void showCompletionDialog(DatabaseCertificate result) {
-        new MaterialAlertDialogBuilder(this)
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        mCompletionDialog = new MaterialAlertDialogBuilder(this)
                 .setMessage(getString(R.string.generateCertSuccess, result.getName()))
                 .setPositiveButton(android.R.string.ok, null)
                 .setOnDismissListener(dialog -> finish())
                 .show();
     }
-
 }

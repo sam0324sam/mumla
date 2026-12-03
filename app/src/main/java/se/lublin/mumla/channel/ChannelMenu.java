@@ -18,6 +18,7 @@
 package se.lublin.mumla.channel;
 
 import android.content.Context;
+import android.util.Log;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
@@ -27,6 +28,7 @@ import androidx.fragment.app.FragmentManager;
 
 import se.lublin.humla.IHumlaService;
 import se.lublin.humla.model.IChannel;
+import se.lublin.humla.util.HumlaDisconnectedException;
 import se.lublin.mumla.R;
 import se.lublin.mumla.db.MumlaDatabase;
 
@@ -34,6 +36,8 @@ import se.lublin.mumla.db.MumlaDatabase;
  * Simplified channel popup menu for walkie-talkie channel switching.
  */
 public class ChannelMenu implements PermissionsPopupMenu.IOnMenuPrepareListener, PopupMenu.OnMenuItemClickListener {
+    private static final String TAG = ChannelMenu.class.getName();
+
     private final Context mContext;
     private final IChannel mChannel;
     private final IHumlaService mService;
@@ -52,11 +56,17 @@ public class ChannelMenu implements PermissionsPopupMenu.IOnMenuPrepareListener,
 
     @Override
     public boolean onMenuItemClick(MenuItem item) {
-        if (!mService.isConnected())
+        if (mService == null || !mService.isConnected()) {
             return false;
+        }
 
         if (item.getItemId() == R.id.context_channel_join) {
-            mService.HumlaSession().joinChannel(mChannel.getId());
+            try {
+                ChannelListFragment.markChannelJoinRequested(mChannel.getId());
+                mService.HumlaSession().joinChannel(mChannel.getId());
+            } catch (HumlaDisconnectedException | IllegalStateException e) {
+                Log.d(TAG, "joinChannel ignored while disconnected: " + e);
+            }
             return true;
         }
         return false;

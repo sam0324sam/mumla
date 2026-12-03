@@ -17,31 +17,45 @@
 
 package se.lublin.mumla.servers;
 
+import android.content.Context;
 import android.os.AsyncTask;
 import android.util.Log;
 
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 
 import se.lublin.humla.model.Server;
+import se.lublin.mumla.telemetry.TelemetryStore;
 
 /**
  * Pings the requested server and returns a ServerInfoResponse.
  * Will return a 'dummy' ServerInfoResponse in the case of failure.
  * @author morlunk
- *
  */
 public class ServerInfoTask extends AsyncTask<Server, Void, ServerInfoResponse> {
     private static final String TAG = ServerInfoTask.class.getName();
 
+    private final Context mAppContext;
     private Server server;
+
+    public ServerInfoTask() {
+        mAppContext = null;
+    }
+
+    public ServerInfoTask(Context context) {
+        mAppContext = context != null ? context.getApplicationContext() : null;
+    }
 
     @Override
     protected ServerInfoResponse doInBackground(Server... params) {
+        if (params == null || params.length == 0 || params[0] == null) {
+            return new ServerInfoResponse();
+        }
         server = params[0];
-        try {
+        try (DatagramSocket socket = new DatagramSocket()) {
             // Create ping message
             ByteBuffer buffer = ByteBuffer.allocate(12);
             buffer.putInt(0); // Request type
@@ -50,7 +64,6 @@ public class ServerInfoTask extends AsyncTask<Server, Void, ServerInfoResponse> 
                     InetAddress.getByName(server.getSrvHost()), server.getSrvPort());
 
             // Send packet and wait for response
-            DatagramSocket socket = new DatagramSocket();
             socket.setSoTimeout(1000);
             socket.setReceiveBufferSize(1024);
 
@@ -62,7 +75,7 @@ public class ServerInfoTask extends AsyncTask<Server, Void, ServerInfoResponse> 
             DatagramPacket responsePacket = new DatagramPacket(responseBuffer, responseBuffer.length);
             socket.receive(responsePacket);
 
-            int latencyInMs = (int) ((System.nanoTime()-startTime)/1000000);
+            int latencyInMs = (int) ((System.nanoTime() - startTime) / 1000000L);
 
             ServerInfoResponse response = new ServerInfoResponse(server, responseBuffer, latencyInMs);
 
@@ -71,11 +84,17 @@ public class ServerInfoTask extends AsyncTask<Server, Void, ServerInfoResponse> 
 
             return response;
 
+        } catch (SocketTimeoutException e) {
+            if (mAppContext != null) {
+                TelemetryStore.getInstance(mAppContext).recordEvent("UI-506", 1, 0);
+            }
         } catch (Exception e) {
-//            e.printStackTrace();
+            Log.d(TAG, "Server ping failed for " + server.getHost() + ": " + e.getMessage());
+            if (mAppContext != null) {
+                TelemetryStore.getInstance(mAppContext).recordEvent("UI-506", 2, 0);
+            }
         }
 
         return new ServerInfoResponse(); // Return dummy in case of failure
     }
-
 }

@@ -17,23 +17,25 @@
 
 package se.lublin.mumla.preference;
 
+import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
 import android.text.InputType;
+import android.util.Log;
 import android.widget.EditText;
 import android.widget.Toast;
 
-import androidx.appcompat.app.AppCompatActivity;
+import androidx.appcompat.app.AlertDialog;
 
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 
 import org.spongycastle.jce.provider.BouncyCastleProvider;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
-import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.security.KeyStore;
@@ -43,104 +45,209 @@ import java.security.cert.CertificateException;
 import java.util.UUID;
 
 import se.lublin.mumla.R;
+import se.lublin.mumla.app.BaseClarityActivity;
+import se.lublin.mumla.app.UiBackgroundExecutor;
 import se.lublin.mumla.db.MumlaDatabase;
 import se.lublin.mumla.db.MumlaSQLiteDatabase;
+import se.lublin.mumla.telemetry.TelemetryStore;
 
 /**
  * Created by andrew on 11/01/16.
  */
-public class CertificateImportActivity extends AppCompatActivity {
+public class CertificateImportActivity extends BaseClarityActivity {
+    private static final String TAG = CertificateImportActivity.class.getName();
     public static final int REQUEST_FILE = 0;
+    private static final int MAX_CERT_BYTES = 1024 * 1024; // 1 MB safety cap
+
+    private AlertDialog mPasswordDialog;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        Intent fileIntent = new Intent(Intent.ACTION_GET_CONTENT);
-        fileIntent.setType("*/*");
-        fileIntent.addCategory(Intent.CATEGORY_OPENABLE);
-        startActivityForResult(fileIntent, REQUEST_FILE);
+        if (savedInstanceState == null) {
+            Intent fileIntent = new Intent(Intent.ACTION_GET_CONTENT);
+            fileIntent.setType("*/*");
+            fileIntent.addCategory(Intent.CATEGORY_OPENABLE);
+            startActivityForResult(fileIntent, REQUEST_FILE);
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (mPasswordDialog != null && mPasswordDialog.isShowing()) {
+            mPasswordDialog.setOnCancelListener(null);
+            mPasswordDialog.dismiss();
+        }
+        mPasswordDialog = null;
+        super.onDestroy();
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
 
-        if (requestCode != REQUEST_FILE)
+        if (requestCode != REQUEST_FILE) {
             return;
+        }
 
-        if (resultCode == RESULT_CANCELED) {
+        if (resultCode == RESULT_CANCELED || data == null || data.getData() == null) {
             finish();
             return;
         }
 
-        Uri uri = data.getData();
-        InputStream is;
-        try {
-            is = getContentResolver().openInputStream(uri);
-        } catch (FileNotFoundException e) {
-            e.printStackTrace();
-            // FIXME(acomminos)
-            finish();
-            return;
-        }
+        final Uri uri = data.getData();
+        final Context appContext = getApplicationContext();
+        UiBackgroundExecutor.execute(() -> {
+            byte[] rawBytes;
+            try (InputStream is = appContext.getContentResolver().openInputStream(uri)) {
+                if (is == null) {
+                    throw new IOException("Null InputStream for uri: " + uri);
+                }
+                rawBytes = readAllBytesBounded(is, MAX_CERT_BYTES);
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to read certificate input stream", e);
+                TelemetryStore.getInstance(appContext).recordEvent("UI-504", 1, 1);
+                UiBackgroundExecutor.postMain(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        Toast.makeText(this, R.string.invalid_certificate, Toast.LENGTH_LONG).show();
+                        finish();
+                    }
+                });
+                return;
+            }
 
-        String displayName;
-        Cursor cursor = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null);
-        if (cursor != null && cursor.moveToFirst()) {
-            displayName = cursor.getString(0);
-        } else {
-            displayName = UUID.randomUUID().toString() + ".p12";
-        }
-        if (cursor != null)
-            cursor.close();
+            String displayName = queryDisplayName(appContext, uri);
+            if (displayName == null || displayName.isEmpty()) {
+                displayName = UUID.randomUUID().toString() + ".p12";
+            }
 
-        storeKeystore(new char[0], displayName, is);
+            final String finalName = displayName;
+            UiBackgroundExecutor.postMain(() -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    storeKeystore(new char[0], finalName, rawBytes);
+                }
+            });
+        });
     }
 
-    private void storeKeystore(final char[] password, final String fileName, final InputStream input) {
-        KeyStore keyStore;
-        try {
-            keyStore = KeyStore.getInstance("PKCS12", new BouncyCastleProvider());
-            keyStore.load(input, password);
-        } catch (CertificateException e) {
-            // A problem occurred when reading the stream; interpret this as a password being
-            // required. Request a password from the user and reattempt decryption.
-            // FIXME(acomminos): examine p12 file's SafeBags to determine the presence of a password
-            final EditText passwordField = new EditText(this);
-            passwordField.setHint(R.string.password);
-            passwordField.setInputType(InputType.TYPE_TEXT_VARIATION_PASSWORD);
-            new MaterialAlertDialogBuilder(this)
-                    .setTitle(R.string.decrypt_certificate)
-                    .setView(passwordField)
-                    .setOnCancelListener(dialog -> finish())
-                    .setPositiveButton(android.R.string.ok, (dialog, which) ->
-                            storeKeystore(passwordField.getText().toString().toCharArray(), fileName, input))
-                    .show();
-            return;
-        } catch (KeyStoreException|IOException|NoSuchAlgorithmException e) {
-            e.printStackTrace();
-            Toast.makeText(this, R.string.invalid_certificate, Toast.LENGTH_LONG).show();
-            finish();
+    private static byte[] readAllBytesBounded(InputStream is, int maxBytes) throws IOException {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        byte[] chunk = new byte[4096];
+        int total = 0;
+        int read;
+        while ((read = is.read(chunk)) != -1) {
+            total += read;
+            if (total > maxBytes) {
+                throw new IOException("Certificate file exceeds max size: " + maxBytes);
+            }
+            buffer.write(chunk, 0, read);
+        }
+        return buffer.toByteArray();
+    }
+
+    private static String queryDisplayName(Context context, Uri uri) {
+        try (Cursor cursor = context.getContentResolver().query(
+                uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                return cursor.getString(0);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to query display name", e);
+        }
+        return null;
+    }
+
+    private void storeKeystore(final char[] password, final String fileName, final byte[] rawBytes) {
+        final Context appContext = getApplicationContext();
+        UiBackgroundExecutor.execute(() -> {
+            KeyStore keyStore;
+            try (ByteArrayInputStream bais = new ByteArrayInputStream(rawBytes)) {
+                keyStore = KeyStore.getInstance("PKCS12", new BouncyCastleProvider());
+                keyStore.load(bais, password);
+            } catch (CertificateException | IOException e) {
+                // SpongyCastle throws IOException (e.g. "PKCS12 key store mac invalid - wrong password or corrupted file")
+                // or CertificateException when a password is required or incorrect.
+                if (e instanceof CertificateException || isPasswordError(e)) {
+                    UiBackgroundExecutor.postMain(() -> promptPasswordAndRetry(fileName, rawBytes));
+                    return;
+                }
+                Log.w(TAG, "Failed to parse PKCS12 certificate", e);
+                TelemetryStore.getInstance(appContext).recordEvent("UI-504", 1, 2);
+                UiBackgroundExecutor.postMain(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        Toast.makeText(this, R.string.invalid_certificate, Toast.LENGTH_LONG).show();
+                        finish();
+                    }
+                });
+                return;
+            } catch (KeyStoreException | NoSuchAlgorithmException e) {
+                Log.w(TAG, "KeyStore error while importing certificate", e);
+                TelemetryStore.getInstance(appContext).recordEvent("UI-504", 1, 3);
+                UiBackgroundExecutor.postMain(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        Toast.makeText(this, R.string.invalid_certificate, Toast.LENGTH_LONG).show();
+                        finish();
+                    }
+                });
+                return;
+            }
+
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            try {
+                keyStore.store(output, new char[0]);
+            } catch (KeyStoreException | IOException | NoSuchAlgorithmException | CertificateException e) {
+                Log.w(TAG, "Failed to serialize certificate without password", e);
+                TelemetryStore.getInstance(appContext).recordEvent("UI-504", 1, 4);
+                UiBackgroundExecutor.postMain(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        Toast.makeText(this, R.string.certificate_load_failed, Toast.LENGTH_LONG).show();
+                        finish();
+                    }
+                });
+                return;
+            }
+
+            MumlaDatabase database = new MumlaSQLiteDatabase(appContext);
+            try {
+                database.addCertificate(fileName, output.toByteArray());
+            } finally {
+                database.close();
+            }
+
+            UiBackgroundExecutor.postMain(() -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    Toast.makeText(this, getString(R.string.certificate_import_success, fileName),
+                            Toast.LENGTH_LONG).show();
+                    finish();
+                }
+            });
+        });
+    }
+
+    private static boolean isPasswordError(Throwable e) {
+        String msg = e.getMessage();
+        if (msg == null) {
+            return false;
+        }
+        String lower = msg.toLowerCase();
+        return lower.contains("mac") || lower.contains("password") || lower.contains("decrypt");
+    }
+
+    private void promptPasswordAndRetry(final String fileName, final byte[] rawBytes) {
+        if (isFinishing() || isDestroyed()) {
             return;
         }
-
-        ByteArrayOutputStream output = new ByteArrayOutputStream();
-        try {
-            keyStore.store(output, new char[0]);
-        } catch (KeyStoreException|IOException|NoSuchAlgorithmException|CertificateException e) {
-            e.printStackTrace();
-            Toast.makeText(this, R.string.certificate_load_failed, Toast.LENGTH_LONG).show();
-            finish();
-            return;
-        }
-
-        MumlaDatabase database = new MumlaSQLiteDatabase(this);
-        database.addCertificate(fileName, output.toByteArray());
-        database.close();
-
-        Toast.makeText(this, getString(R.string.certificate_import_success, fileName),
-                       Toast.LENGTH_LONG).show();
-        finish();
+        final EditText passwordField = new EditText(this);
+        passwordField.setHint(R.string.password);
+        passwordField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        mPasswordDialog = new MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.decrypt_certificate)
+                .setView(passwordField)
+                .setOnCancelListener(dialog -> finish())
+                .setNegativeButton(android.R.string.cancel, (dialog, which) -> finish())
+                .setPositiveButton(android.R.string.ok, (dialog, which) ->
+                        storeKeystore(passwordField.getText().toString().toCharArray(), fileName, rawBytes))
+                .show();
     }
 }

@@ -17,31 +17,18 @@
 
 package se.lublin.mumla.channel;
 
-import se.lublin.mumla.app.DialogUtils;
-
-import static android.Manifest.permission.READ_EXTERNAL_STORAGE;
-import static android.content.pm.PackageManager.PERMISSION_GRANTED;
-import static android.os.Build.VERSION.SDK_INT;
 import static android.view.KeyEvent.KEYCODE_ENTER;
 import static android.view.inputmethod.EditorInfo.IME_NULL;
 
-import static androidx.core.content.ContextCompat.checkSelfPermission;
-
 import android.app.Activity;
 import android.content.Context;
-import android.content.res.Resources;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
-import android.graphics.Matrix;
-import android.net.Uri;
-import android.os.Build;
 import android.os.Bundle;
 import android.text.Editable;
 import android.text.Html;
 import android.text.TextWatcher;
 import android.text.method.LinkMovementMethod;
-import android.util.Base64;
 import android.util.Log;
+import android.util.LruCache;
 import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.Menu;
@@ -74,6 +61,7 @@ import se.lublin.humla.util.HumlaDisconnectedException;
 import se.lublin.humla.util.HumlaObserver;
 import se.lublin.humla.util.IHumlaObserver;
 import se.lublin.mumla.R;
+import se.lublin.mumla.app.DialogUtils;
 import se.lublin.mumla.service.IChatMessage;
 import se.lublin.mumla.util.HumlaServiceFragment;
 
@@ -81,39 +69,59 @@ public class ChannelChatFragment extends HumlaServiceFragment implements ChatTar
     private static final String TAG = ChannelChatFragment.class.getName();
 
     private static final Pattern LINK_PATTERN = Pattern.compile("(https?://\\S+)");
+    private static final String ROSTER_SUMMARY_MARKER = "【全員最近定位紀錄總表】";
 
-    private IHumlaObserver mServiceObserver = new HumlaObserver() {
+    private final IHumlaObserver mServiceObserver = new HumlaObserver() {
 
         @Override
         public void onMessageLogged(IMessage message) {
+            if (!isAdded() || message == null) {
+                return;
+            }
             addChatMessage(new IChatMessage.TextMessage(message), true);
         }
 
         @Override
         public void onLogInfo(String message) {
+            if (!isAdded()) {
+                return;
+            }
             addChatMessage(new IChatMessage.InfoMessage(IChatMessage.InfoMessage.Type.INFO, message), true);
         }
 
         @Override
         public void onLogWarning(String message) {
+            if (!isAdded()) {
+                return;
+            }
             addChatMessage(new IChatMessage.InfoMessage(IChatMessage.InfoMessage.Type.WARNING, message), true);
         }
 
         @Override
         public void onLogError(String message) {
+            if (!isAdded()) {
+                return;
+            }
             addChatMessage(new IChatMessage.InfoMessage(IChatMessage.InfoMessage.Type.ERROR, message), true);
         }
 
         @Override
         public void onUserJoinedChannel(IUser user, IChannel newChannel, IChannel oldChannel) {
+            if (!isAdded() || mTargetProvider == null) {
+                return;
+            }
             IHumlaService service = getService();
             if (service != null && service.isConnected()) {
-                IHumlaSession session = service.HumlaSession();
-                if (user != null && session.getSessionUser() != null &&
-                        user.equals(session.getSessionUser()) &&
-                        mTargetProvider.getChatTarget() == null) {
-                    // Update chat target when user changes channels without a target.
-                    updateChatTargetText(null);
+                try {
+                    IHumlaSession session = service.HumlaSession();
+                    if (user != null && session.getSessionUser() != null &&
+                            user.equals(session.getSessionUser()) &&
+                            mTargetProvider.getChatTarget() == null) {
+                        // Update chat target when user changes channels without a target.
+                        updateChatTargetText(null);
+                    }
+                } catch (HumlaDisconnectedException | IllegalStateException e) {
+                    Log.d(TAG, "exception in onUserJoinedChannel: " + e);
                 }
             }
         }
@@ -144,13 +152,17 @@ public class ChannelChatFragment extends HumlaServiceFragment implements ChatTar
     @Override
     public void onResume() {
         super.onResume();
-        mTargetProvider.registerChatTargetListener(this);
+        if (mTargetProvider != null) {
+            mTargetProvider.registerChatTargetListener(this);
+        }
     }
 
     @Override
     public void onPause() {
         super.onPause();
-        mTargetProvider.unregisterChatTargetListener(this);
+        if (mTargetProvider != null) {
+            mTargetProvider.unregisterChatTargetListener(this);
+        }
     }
 
     @Override
@@ -172,7 +184,6 @@ public class ChannelChatFragment extends HumlaServiceFragment implements ChatTar
         });
 
         mChatTextEdit.addTextChangedListener(new TextWatcher() {
-
             @Override
             public void onTextChanged(CharSequence s, int start, int before, int count) {
                 mSendButton.setEnabled(mChatTextEdit.getText().length() > 0);
@@ -184,11 +195,12 @@ public class ChannelChatFragment extends HumlaServiceFragment implements ChatTar
 
             @Override
             public void afterTextChanged(Editable s) {
-
             }
         });
 
-        updateChatTargetText(mTargetProvider.getChatTarget());
+        if (mTargetProvider != null) {
+            updateChatTargetText(mTargetProvider.getChatTarget());
+        }
         return view;
     }
 
@@ -214,23 +226,24 @@ public class ChannelChatFragment extends HumlaServiceFragment implements ChatTar
 
     /**
      * Adds the passed text to the fragment chat body.
-     *
-     * @param message The message to add.
-     * @param scroll  Whether to scroll to the bottom after adding the message.
      */
     public void addChatMessage(IChatMessage message, boolean scroll) {
-        if (mChatAdapter == null) return;
+        if (!isAdded() || mChatAdapter == null || message == null) {
+            return;
+        }
+
+        mChatAdapter.setNotifyOnChange(false);
 
         // Prune older roster summary messages to prevent chat clutter and save memory
         if (message instanceof IChatMessage.TextMessage) {
             IChatMessage.TextMessage tm = (IChatMessage.TextMessage) message;
             String text = tm.getMessage() != null ? tm.getMessage().getMessage() : null;
-            if (text != null && text.contains("【全員最近定位紀錄總表】")) {
+            if (text != null && text.contains(ROSTER_SUMMARY_MARKER)) {
                 for (int i = mChatAdapter.getCount() - 1; i >= 0; i--) {
                     IChatMessage item = mChatAdapter.getItem(i);
                     if (item instanceof IChatMessage.TextMessage) {
                         IMessage oldMsg = ((IChatMessage.TextMessage) item).getMessage();
-                        if (oldMsg != null && oldMsg.getMessage() != null && oldMsg.getMessage().contains("【全員最近定位紀錄總表】")) {
+                        if (oldMsg != null && oldMsg.getMessage() != null && oldMsg.getMessage().contains(ROSTER_SUMMARY_MARKER)) {
                             mChatAdapter.remove(item);
                         }
                     }
@@ -250,24 +263,20 @@ public class ChannelChatFragment extends HumlaServiceFragment implements ChatTar
             }
         }
 
-        if (scroll) {
-            mChatList.post(new Runnable() {
+        mChatAdapter.setNotifyOnChange(true);
+        mChatAdapter.notifyDataSetChanged();
 
-                @Override
-                public void run() {
+        if (scroll && mChatList != null) {
+            mChatList.post(() -> {
+                if (mChatList != null && mChatAdapter != null && mChatAdapter.getCount() > 0) {
                     mChatList.smoothScrollToPosition(mChatAdapter.getCount() - 1);
                 }
             });
         }
     }
 
-    /**
-     * Sends the message currently in
-     * {@link se.lublin.mumla.channel.ChannelChatFragment#mChatTextEdit}
-     * to the remote server. Clears the message box if the message was sent successfully.
-     */
     private void sendMessageFromEditor(View v) {
-        if (mChatTextEdit.length() == 0) {
+        if (mChatTextEdit == null || mChatTextEdit.length() == 0) {
             return;
         }
         String message = mChatTextEdit.getText().toString();
@@ -282,48 +291,42 @@ public class ChannelChatFragment extends HumlaServiceFragment implements ChatTar
         try {
             sendMessage(message);
             mChatTextEdit.setText("");
-        } catch (HumlaDisconnectedException e) {
+        } catch (HumlaDisconnectedException | IllegalStateException e) {
             Log.d(TAG, "exception from sendMessage: " + e);
         }
     }
 
-    /**
-     * Sends a message to the remote server.
-     *
-     * @param message The message to send.
-     * @throws HumlaDisconnectedException If the service is disconnected.
-     */
     private void sendMessage(String message) throws HumlaDisconnectedException {
-        if (getService() == null) {
-            Log.d(TAG,"getService()==null in sendMessage");
+        if (getService() == null || !getService().isConnected()) {
+            Log.d(TAG, "service not connected in sendMessage");
             return;
         }
         IHumlaSession session = getService().HumlaSession();
 
         String formattedMessage = markupOutgoingMessage(message);
-        ChatTargetProvider.ChatTarget target = mTargetProvider.getChatTarget();
+        ChatTargetProvider.ChatTarget target = mTargetProvider != null ? mTargetProvider.getChatTarget() : null;
         IMessage responseMessage = null;
-        if (target == null)
-            responseMessage = session.sendChannelTextMessage(session.getSessionChannel().getId(), formattedMessage, false);
-        else if (target.getUser() != null)
+        if (target == null) {
+            IChannel sessionChannel = session.getSessionChannel();
+            if (sessionChannel == null) {
+                Log.w(TAG, "sessionChannel is null in sendMessage");
+                return;
+            }
+            responseMessage = session.sendChannelTextMessage(sessionChannel.getId(), formattedMessage, false);
+        } else if (target.getUser() != null) {
             responseMessage = session.sendUserTextMessage(target.getUser().getSession(), formattedMessage);
-        else if (target.getChannel() != null)
+        } else if (target.getChannel() != null) {
             responseMessage = session.sendChannelTextMessage(target.getChannel().getId(), formattedMessage, false);
-        addChatMessage(new IChatMessage.TextMessage(responseMessage), true);
+        }
+        if (responseMessage != null) {
+            addChatMessage(new IChatMessage.TextMessage(responseMessage), true);
+        }
     }
 
-    /**
-     * Adds HTML markup to the message, replacing links and newlines.
-     *
-     * @param message The message to markup.
-     * @return HTML data.
-     */
     private String markupOutgoingMessage(String message) {
-        String formattedBody = message;
-        Matcher matcher = LINK_PATTERN.matcher(formattedBody);
-        formattedBody = matcher.replaceAll("<a href=\"$1\">$1</a>")
+        Matcher matcher = LINK_PATTERN.matcher(message);
+        return matcher.replaceAll("<a href=\"$1\">$1</a>")
                 .replaceAll("\n", "<br>");
-        return formattedBody;
     }
 
     public void clear() {
@@ -339,33 +342,37 @@ public class ChannelChatFragment extends HumlaServiceFragment implements ChatTar
      * Updates hint displaying chat target.
      */
     public void updateChatTargetText(final ChatTargetProvider.ChatTarget target) {
-        if (getService() == null || !getService().isConnected()) return;
-
-        IHumlaSession session = getService().HumlaSession();
-        String hint = null;
-        if (target == null && session.getSessionChannel() != null) {
-            hint = getString(R.string.messageToChannel, session.getSessionChannel().getName());
-        } else if (target != null && target.getUser() != null) {
-            hint = getString(R.string.messageToUser, target.getUser().getName());
-        } else if (target != null && target.getChannel() != null) {
-            hint = getString(R.string.messageToChannel, target.getChannel().getName());
+        if (!isAdded() || mChatTextEdit == null || getService() == null || !getService().isConnected()) {
+            return;
         }
-        mChatTextEdit.setHint(hint);
-        mChatTextEdit.requestLayout(); // Needed to update bounds after hint change.
-    }
 
+        try {
+            IHumlaSession session = getService().HumlaSession();
+            String hint = null;
+            if (target == null && session.getSessionChannel() != null) {
+                hint = getString(R.string.messageToChannel, session.getSessionChannel().getName());
+            } else if (target != null && target.getUser() != null) {
+                hint = getString(R.string.messageToUser, target.getUser().getName());
+            } else if (target != null && target.getChannel() != null) {
+                hint = getString(R.string.messageToChannel, target.getChannel().getName());
+            }
+            mChatTextEdit.setHint(hint);
+            mChatTextEdit.requestLayout();
+        } catch (HumlaDisconnectedException | IllegalStateException e) {
+            Log.d(TAG, "exception in updateChatTargetText: " + e);
+        }
+    }
 
     @Override
     public void onServiceBound(IHumlaService service) {
-        if (getService() == null) {
+        if (!isAdded() || getActivity() == null || getService() == null || mChatList == null) {
             return;
         }
 
         mChatAdapter = new ChannelChatAdapter(getActivity(), service, getService().getMessageLog());
         mChatList.setAdapter(mChatAdapter);
-        mChatList.post(new Runnable() {
-            @Override
-            public void run() {
+        mChatList.post(() -> {
+            if (mChatList != null && mChatAdapter != null && mChatAdapter.getCount() > 0) {
                 mChatList.setSelection(mChatAdapter.getCount() - 1);
             }
         });
@@ -384,6 +391,8 @@ public class ChannelChatFragment extends HumlaServiceFragment implements ChatTar
     private static class ChannelChatAdapter extends ArrayAdapter<IChatMessage> {
         private final IHumlaService mService;
         private final DateFormat mDateFormat;
+        private final Date mReusableDate = new Date();
+        private final LruCache<Integer, CharSequence> mHtmlCache = new LruCache<>(100);
 
         public ChannelChatAdapter(Context context, IHumlaService service, List<IChatMessage> messages) {
             super(context, 0, new ArrayList<>(messages));
@@ -394,26 +403,31 @@ public class ChannelChatFragment extends HumlaServiceFragment implements ChatTar
         @Override
         public View getView(int position, View convertView, ViewGroup parent) {
             View v = convertView;
+            final ViewHolder holder;
             if (v == null) {
                 v = LayoutInflater.from(getContext()).inflate(R.layout.list_chat_item, parent, false);
+                holder = new ViewHolder(v);
+                v.setTag(holder);
+            } else {
+                holder = (ViewHolder) v.getTag();
             }
 
-            final LinearLayout chatBox = (LinearLayout) v.findViewById(R.id.list_chat_item_box);
-            final TextView targetText = (TextView) v.findViewById(R.id.list_chat_item_target);
-            final TextView messageText = (TextView) v.findViewById(R.id.list_chat_item_text);
-            TextView timeText = (TextView) v.findViewById(R.id.list_chat_item_time);
-
             IChatMessage message = getItem(position);
+            if (message == null) {
+                return v;
+            }
             message.accept(new IChatMessage.Visitor() {
                 @Override
                 public void visit(IChatMessage.TextMessage message) {
                     IMessage textMessage = message.getMessage();
                     String targetMessage = getContext().getString(R.string.unknown);
-                    boolean selfAuthored;
-                    try {
-                        selfAuthored = textMessage.getActor() == mService.HumlaSession().getSessionId();
-                    } catch (HumlaDisconnectedException e) {
-                        selfAuthored = false;
+                    boolean selfAuthored = false;
+                    if (mService != null && mService.isConnected()) {
+                        try {
+                            selfAuthored = textMessage.getActor() == mService.HumlaSession().getSessionId();
+                        } catch (HumlaDisconnectedException | IllegalStateException ignored) {
+                            selfAuthored = false;
+                        }
                     }
 
                     if (textMessage.getTargetChannels() != null && !textMessage.getTargetChannels().isEmpty()) {
@@ -436,22 +450,32 @@ public class ChannelChatFragment extends HumlaServiceFragment implements ChatTar
                     }
 
                     int gravity = selfAuthored ? Gravity.RIGHT : Gravity.LEFT;
-                    chatBox.setGravity(gravity);
-                    messageText.setGravity(gravity);
-                    targetText.setText(targetMessage);
-                    targetText.setVisibility(View.VISIBLE);
+                    holder.chatBox.setGravity(gravity);
+                    holder.messageText.setGravity(gravity);
+                    holder.targetText.setText(targetMessage);
+                    holder.targetText.setVisibility(View.VISIBLE);
                 }
 
                 @Override
                 public void visit(IChatMessage.InfoMessage message) {
-                    targetText.setVisibility(View.GONE);
-                    chatBox.setGravity(Gravity.LEFT);
-                    messageText.setGravity(Gravity.LEFT);
+                    holder.targetText.setVisibility(View.GONE);
+                    holder.chatBox.setGravity(Gravity.LEFT);
+                    holder.messageText.setGravity(Gravity.LEFT);
                 }
             });
-            timeText.setText(mDateFormat.format(new Date(message.getReceivedTime())));
-            messageText.setText(Html.fromHtml(message.getBody(), null, null));
-            messageText.setMovementMethod(LinkMovementMethod.getInstance());
+
+            mReusableDate.setTime(message.getReceivedTime());
+            holder.timeText.setText(mDateFormat.format(mReusableDate));
+
+            int cacheKey = System.identityHashCode(message);
+            CharSequence formatted = mHtmlCache.get(cacheKey);
+            if (formatted == null) {
+                String body = message.getBody();
+                formatted = body != null ? Html.fromHtml(body, null, null) : "";
+                mHtmlCache.put(cacheKey, formatted);
+            }
+            holder.messageText.setText(formatted);
+            holder.messageText.setMovementMethod(LinkMovementMethod.getInstance());
 
             return v;
         }
@@ -464,6 +488,20 @@ public class ChannelChatFragment extends HumlaServiceFragment implements ChatTar
         @Override
         public boolean isEnabled(int position) {
             return false; // Makes links clickable.
+        }
+
+        private static final class ViewHolder {
+            final LinearLayout chatBox;
+            final TextView targetText;
+            final TextView messageText;
+            final TextView timeText;
+
+            ViewHolder(View v) {
+                chatBox = v.findViewById(R.id.list_chat_item_box);
+                targetText = v.findViewById(R.id.list_chat_item_target);
+                messageText = v.findViewById(R.id.list_chat_item_text);
+                timeText = v.findViewById(R.id.list_chat_item_time);
+            }
         }
     }
 }

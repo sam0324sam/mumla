@@ -17,8 +17,10 @@
 
 package se.lublin.mumla.preference;
 
+import android.content.Context;
 import android.content.DialogInterface;
 import android.os.Bundle;
+import android.util.Log;
 import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
@@ -26,7 +28,7 @@ import android.widget.ArrayAdapter;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
-import androidx.appcompat.app.AppCompatActivity;
+import androidx.appcompat.app.AlertDialog;
 
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 
@@ -35,36 +37,70 @@ import java.util.List;
 
 import se.lublin.mumla.R;
 import se.lublin.mumla.Settings;
+import se.lublin.mumla.app.BaseClarityActivity;
+import se.lublin.mumla.app.UiBackgroundExecutor;
 import se.lublin.mumla.db.DatabaseCertificate;
 import se.lublin.mumla.db.MumlaDatabase;
 import se.lublin.mumla.db.MumlaSQLiteDatabase;
+import se.lublin.mumla.telemetry.TelemetryStore;
 
 /**
  * Created by andrew on 11/01/16.
  */
-public class CertificateSelectActivity extends AppCompatActivity implements DialogInterface.OnClickListener, DialogInterface.OnDismissListener {
+public class CertificateSelectActivity extends BaseClarityActivity implements DialogInterface.OnClickListener, DialogInterface.OnDismissListener {
+    private static final String TAG = CertificateSelectActivity.class.getName();
+
     private List<ICertificateItem> mCertificates;
+    private AlertDialog mDialog;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        Settings settings = Settings.getInstance(this);
-        mCertificates = new ArrayList<>();
-        mCertificates.add(new NoCertificateItem(getString(R.string.no_certificate), settings));
-        MumlaDatabase database = new MumlaSQLiteDatabase(this);
-        for (DatabaseCertificate certificate : database.getCertificates()) {
-            mCertificates.add(new CertificateItem(certificate, settings));
-        }
-        database.close();
+        final Context appContext = getApplicationContext();
+        final String noCertLabel = getString(R.string.no_certificate);
+        UiBackgroundExecutor.execute(() -> {
+            Settings settings = Settings.getInstance(appContext);
+            List<ICertificateItem> items = new ArrayList<>();
+            items.add(new NoCertificateItem(noCertLabel, settings));
+            MumlaDatabase database = new MumlaSQLiteDatabase(appContext);
+            try {
+                for (DatabaseCertificate certificate : database.getCertificates()) {
+                    items.add(new CertificateItem(certificate, settings));
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to load certificates", e);
+                TelemetryStore.getInstance(appContext).recordEvent("UI-504", 0, 0);
+            } finally {
+                database.close();
+            }
 
-        showCertificateSelectionDialog();
+            UiBackgroundExecutor.postMain(() -> {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                mCertificates = items;
+                showCertificateSelectionDialog();
+            });
+        });
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (mDialog != null && mDialog.isShowing()) {
+            mDialog.setOnDismissListener(null);
+            mDialog.dismiss();
+        }
+        mDialog = null;
+        super.onDestroy();
     }
 
     @Override
     public void onClick(DialogInterface dialog, int which) {
-        ICertificateItem certificate = mCertificates.get(which);
-        certificate.onActivate();
+        if (mCertificates != null && which >= 0 && which < mCertificates.size()) {
+            ICertificateItem certificate = mCertificates.get(which);
+            certificate.onActivate();
+        }
         finish();
     }
 
@@ -91,7 +127,8 @@ public class CertificateSelectActivity extends AppCompatActivity implements Dial
         };
         builder.setSingleChoiceItems(adapter, defaultCertificatePosition, this);
         builder.setNegativeButton(android.R.string.cancel, null);
-        builder.show().setOnDismissListener(this);
+        mDialog = builder.show();
+        mDialog.setOnDismissListener(this);
     }
 
     @Override

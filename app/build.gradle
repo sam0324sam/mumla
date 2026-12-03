@@ -74,6 +74,10 @@ android {
         commandLine "git", "rev-list", "--count", "HEAD"
     }.standardOutput.asText.get().trim().toInteger()
 
+    def gitCommitTimestampMs = providers.exec {
+        commandLine "git", "log", "-1", "--format=%ct"
+    }.standardOutput.asText.get().trim().toLong() * 1000L
+
     def baseVersionTag = gitDescribe.split("-")[0]
 
     defaultConfig {
@@ -93,11 +97,15 @@ android {
         // Trim 30+ unused locales from resources.arsc (keep Traditional Chinese & English only)
         resourceConfigurations += ['zh-rTW', 'en']
 
-        buildConfigField "long", "TIMESTAMP", System.currentTimeMillis() + "L"
+        buildConfigField "long", "TIMESTAMP", gitCommitTimestampMs + "L"
         buildConfigField "String", "VERSIONTAG", "\"" + gitDescribe.split("-")[0] + "\""
         buildConfigField "String", "GIT_SHA", "\"" + gitSha + "\""
 
-        testInstrumentationRunner "android.test.InstrumentationTestRunner"
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    testOptions {
+        unitTests.returnDefaultValues = true
     }
 
     flavorDimensions "release"
@@ -151,9 +159,11 @@ dependencies {
     implementation project(":libraries:humla")
     implementation 'androidx.appcompat:appcompat:1.7.1'
     implementation 'androidx.cardview:cardview:1.0.0'
-    implementation 'androidx.documentfile:documentfile:1.1.0'
     implementation 'androidx.fragment:fragment:1.8.9'
     implementation 'androidx.recyclerview:recyclerview:1.4.0'
     implementation 'com.google.android.material:material:1.13.0'
     implementation 'androidx.preference:preference:1.2.1'
+
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
 }

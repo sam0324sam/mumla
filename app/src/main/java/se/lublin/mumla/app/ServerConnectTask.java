@@ -22,6 +22,9 @@ import android.content.Intent;
 import android.media.AudioManager;
 import android.media.MediaRecorder;
 import android.os.AsyncTask;
+import android.util.Log;
+
+import androidx.core.content.ContextCompat;
 
 import java.util.ArrayList;
 
@@ -32,25 +35,31 @@ import se.lublin.mumla.R;
 import se.lublin.mumla.Settings;
 import se.lublin.mumla.db.MumlaDatabase;
 import se.lublin.mumla.service.MumlaService;
+import se.lublin.mumla.telemetry.TelemetryStore;
 import se.lublin.mumla.util.MumlaTrustStore;
 
 /**
  * Constructs an intent for connection to a MumlaService and executes it.
- * Created by andrew on 20/08/14.
+ * Holds ApplicationContext (never an Activity) and uses startForegroundService on API 26+.
  */
 public class ServerConnectTask extends AsyncTask<Server, Void, Intent> {
-    private Context mContext;
-    private MumlaDatabase mDatabase;
-    private Settings mSettings;
+    private static final String TAG = ServerConnectTask.class.getName();
+
+    private final Context mAppContext;
+    private final MumlaDatabase mDatabase;
+    private final Settings mSettings;
 
     public ServerConnectTask(Context context, MumlaDatabase database) {
-        mContext = context;
+        mAppContext = context.getApplicationContext();
         mDatabase = database;
-        mSettings = Settings.getInstance(context);
+        mSettings = Settings.getInstance(mAppContext);
     }
 
     @Override
     protected Intent doInBackground(Server... params) {
+        if (params == null || params.length == 0 || params[0] == null) {
+            return null;
+        }
         Server server = params[0];
 
         /* Convert input method defined in settings to an integer format used by Humla. */
@@ -61,9 +70,9 @@ public class ServerConnectTask extends AsyncTask<Server, Void, Intent> {
         int audioStream = mSettings.isHandsetMode() ?
                 AudioManager.STREAM_VOICE_CALL : AudioManager.STREAM_MUSIC;
 
-        Intent connectIntent = new Intent(mContext, MumlaService.class);
+        Intent connectIntent = new Intent(mAppContext, MumlaService.class);
         connectIntent.putExtra(HumlaService.EXTRAS_SERVER, server);
-        connectIntent.putExtra(HumlaService.EXTRAS_CLIENT_NAME, mContext.getString(R.string.app_name)+" "+ BuildConfig.VERSION_NAME);
+        connectIntent.putExtra(HumlaService.EXTRAS_CLIENT_NAME, mAppContext.getString(R.string.app_name) + " " + BuildConfig.VERSION_NAME);
         connectIntent.putExtra(HumlaService.EXTRAS_TRANSMIT_MODE, inputMethod);
         connectIntent.putExtra(HumlaService.EXTRAS_DETECTION_THRESHOLD, mSettings.getDetectionThreshold());
         connectIntent.putExtra(HumlaService.EXTRAS_AMPLITUDE_BOOST, mSettings.getAmplitudeBoostMultiplier());
@@ -78,7 +87,7 @@ public class ServerConnectTask extends AsyncTask<Server, Void, Intent> {
         connectIntent.putExtra(HumlaService.EXTRAS_AUDIO_SOURCE, audioSource);
         connectIntent.putExtra(HumlaService.EXTRAS_AUDIO_STREAM, audioStream);
         connectIntent.putExtra(HumlaService.EXTRAS_FRAMES_PER_PACKET, mSettings.getFramesPerPacket());
-        connectIntent.putExtra(HumlaService.EXTRAS_TRUST_STORE, MumlaTrustStore.getTrustStorePath(mContext));
+        connectIntent.putExtra(HumlaService.EXTRAS_TRUST_STORE, MumlaTrustStore.getTrustStorePath(mAppContext));
         connectIntent.putExtra(HumlaService.EXTRAS_TRUST_STORE_PASSWORD, MumlaTrustStore.getTrustStorePassword());
         connectIntent.putExtra(HumlaService.EXTRAS_TRUST_STORE_FORMAT, MumlaTrustStore.getTrustStoreFormat());
         connectIntent.putExtra(HumlaService.EXTRAS_HALF_DUPLEX, mSettings.isHalfDuplex());
@@ -94,9 +103,9 @@ public class ServerConnectTask extends AsyncTask<Server, Void, Intent> {
         if (mSettings.isUsingCertificate()) {
             long certificateId = mSettings.getDefaultCertificate();
             byte[] certificate = mDatabase.getCertificateData(certificateId);
-            if (certificate != null)
+            if (certificate != null) {
                 connectIntent.putExtra(HumlaService.EXTRAS_CERTIFICATE, certificate);
-            // TODO(acomminos): handle the case where a certificate's data is unavailable.
+            }
         }
 
         connectIntent.setAction(HumlaService.ACTION_CONNECT);
@@ -106,6 +115,14 @@ public class ServerConnectTask extends AsyncTask<Server, Void, Intent> {
     @Override
     protected void onPostExecute(Intent intent) {
         super.onPostExecute(intent);
-        mContext.startService(intent);
+        if (intent == null) {
+            return;
+        }
+        try {
+            ContextCompat.startForegroundService(mAppContext, intent);
+        } catch (IllegalStateException e) {
+            Log.e(TAG, "Failed to start foreground MumlaService", e);
+            TelemetryStore.getInstance(mAppContext).recordEvent("UI-501", 20, 0);
+        }
     }
 }

@@ -1,5 +1,6 @@
 package se.lublin.mumla.app;
 
+import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
@@ -10,6 +11,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.KeyEvent;
 import android.view.View;
@@ -17,6 +19,7 @@ import android.view.Window;
 import android.view.WindowManager;
 
 import se.lublin.mumla.service.MumlaService;
+import se.lublin.mumla.telemetry.TelemetryStore;
 
 /**
  * 口袋純淨防誤觸鎖定層：
@@ -29,23 +32,29 @@ import se.lublin.mumla.service.MumlaService;
  */
 public class PocketLockActivity extends Activity {
     private static final String TAG = "PocketLockActivity";
-    private static volatile PocketLockActivity sInstance;
-    private static volatile long sUnlockFinishTime = 0;
+    private static final long UNLOCK_GRACE_WINDOW_MS = 900L;
+    private static final long CLOSE_DIALOGS_THROTTLE_MS = 400L;
+    private static final Handler sMainHandler = new Handler(Looper.getMainLooper());
 
-    private long mLastCloseDialogsTime = 0;
+    private static volatile PocketLockActivity sInstance;
+    private static volatile long sUnlockFinishElapsedMs = -UNLOCK_GRACE_WINDOW_MS;
+
+    private long mLastCloseDialogsElapsedMs = -CLOSE_DIALOGS_THROTTLE_MS;
     private PowerManager.WakeLock mFocusWakeLock;
     private PocketLockKeyController mKeyController;
 
     private final Handler mHandler = new Handler(Looper.getMainLooper());
-    private boolean mIsUnlocking = false;
+    private volatile boolean mIsUnlocking = false;
     private final Runnable mFinishRunnable = new Runnable() {
         @Override
         public void run() {
             Log.i(TAG, "Unlocking transition complete. Finishing PocketLockActivity.");
-            sUnlockFinishTime = System.currentTimeMillis();
+            sUnlockFinishElapsedMs = SystemClock.elapsedRealtime();
             finish();
             overridePendingTransition(0, 0);
-            sInstance = null;
+            if (sInstance == PocketLockActivity.this) {
+                sInstance = null;
+            }
         }
     };
 
@@ -59,11 +68,16 @@ public class PocketLockActivity extends Activity {
     };
 
     public static boolean isLocked() {
-        return sInstance != null && !sInstance.isFinishing();
+        PocketLockActivity instance = sInstance;
+        return instance != null && !instance.isFinishing();
     }
 
     public static boolean isLockedOrRecentlyUnlocked() {
-        return isLocked() || (System.currentTimeMillis() - sUnlockFinishTime < 900);
+        if (isLocked()) {
+            return true;
+        }
+        long unlockElapsed = sUnlockFinishElapsedMs;
+        return unlockElapsed > 0 && (SystemClock.elapsedRealtime() - unlockElapsed < UNLOCK_GRACE_WINDOW_MS);
     }
 
     public static void notifyHardwareVolumeUpEvent(boolean isDown) {
@@ -98,9 +112,14 @@ public class PocketLockActivity extends Activity {
     }
 
     public static void dismiss() {
-        if (sInstance != null && !sInstance.isFinishing()) {
-            sUnlockFinishTime = System.currentTimeMillis();
-            sInstance.finish();
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            sMainHandler.post(PocketLockActivity::dismiss);
+            return;
+        }
+        PocketLockActivity instance = sInstance;
+        if (instance != null && !instance.isFinishing()) {
+            sUnlockFinishElapsedMs = SystemClock.elapsedRealtime();
+            instance.finish();
             sInstance = null;
         }
     }
@@ -191,7 +210,10 @@ public class PocketLockActivity extends Activity {
                 }
                 mFocusWakeLock.acquire(timeoutMs);
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to acquire PocketLock WakeLock", e);
+            TelemetryStore.getInstance(this).recordEvent("UI-505", 1, 0);
+        }
     }
 
     private void releaseWakeFocus() {
@@ -200,7 +222,10 @@ public class PocketLockActivity extends Activity {
                 if (mFocusWakeLock.isHeld()) {
                     mFocusWakeLock.release();
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to release PocketLock WakeLock", e);
+                TelemetryStore.getInstance(this).recordEvent("UI-505", 2, 0);
+            }
             mFocusWakeLock = null;
         }
     }
@@ -216,16 +241,23 @@ public class PocketLockActivity extends Activity {
         }
     }
 
+    @SuppressWarnings("deprecation")
     private void closeSystemDialogsThrottled() {
-        long now = System.currentTimeMillis();
-        if (now - mLastCloseDialogsTime >= 400) {
-            mLastCloseDialogsTime = now;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        if (now - mLastCloseDialogsElapsedMs >= CLOSE_DIALOGS_THROTTLE_MS) {
+            mLastCloseDialogsElapsedMs = now;
             try {
                 sendBroadcast(new Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS));
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                Log.w(TAG, "ACTION_CLOSE_SYSTEM_DIALOGS failed", e);
+            }
         }
     }
 
+    @SuppressLint("GestureBackNavigation")
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         int keyCode = event.getKeyCode();
@@ -233,7 +265,7 @@ public class PocketLockActivity extends Activity {
 
         // 解鎖過渡期間徹底吞噬所有按鍵與放開事件，防止多按或放開事件洩漏給底層 MumlaActivity
         if (mIsUnlocking) {
-            sUnlockFinishTime = System.currentTimeMillis();
+            sUnlockFinishElapsedMs = SystemClock.elapsedRealtime();
             if (action == KeyEvent.ACTION_UP && keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
                 mHandler.removeCallbacks(mFinishRunnable);
                 mHandler.postDelayed(mFinishRunnable, 380);
@@ -293,7 +325,7 @@ public class PocketLockActivity extends Activity {
     private void unlockAndFinish(MumlaService service) {
         if (mIsUnlocking) return;
         mIsUnlocking = true;
-        sUnlockFinishTime = System.currentTimeMillis();
+        sUnlockFinishElapsedMs = SystemClock.elapsedRealtime();
         Log.i(TAG, "Unlocked by 5 clean DPAD_DOWN clicks! Playing ACK and buffering release event.");
 
         if (service != null) {
@@ -304,6 +336,7 @@ public class PocketLockActivity extends Activity {
         mHandler.postDelayed(mFinishRunnable, 500);
     }
 
+    @SuppressLint("GestureBackNavigation")
     @Override
     public void onBackPressed() {
         // 嚴禁返回鍵退出

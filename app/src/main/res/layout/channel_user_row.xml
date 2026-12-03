@@ -17,6 +17,7 @@
   -->
 
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:app="http://schemas.android.com/apk/res-auto"
               xmlns:custom="http://schemas.android.com/apk/res-auto"
     android:id="@+id/user_row_title"
     android:layout_width="match_parent"
@@ -62,6 +63,6 @@
         custom:srcCompat="@drawable/ic_more_vert_black_24dp"
         android:layout_gravity="center"
         android:paddingLeft="8dp"
-        android:tint="?android:textColorSecondary"
+        app:tint="?android:textColorSecondary"
         android:background="?attr/selectableItemBackgroundBorderless"/>
 </LinearLayout>

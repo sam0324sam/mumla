@@ -8,6 +8,7 @@ import static se.lublin.mumla.Settings.PREF_THEME;
 
 import android.app.Application;
 import android.content.SharedPreferences;
+import android.os.SystemClock;
 
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatDelegate;
@@ -16,8 +17,15 @@ import androidx.preference.PreferenceManager;
 import se.lublin.mumla.util.CrashLogHandler;
 
 public class MumlaApplication extends Application implements SharedPreferences.OnSharedPreferenceChangeListener {
+    private static volatile long sAppCreateElapsedMs = 0L;
+
+    public static long getAppCreateElapsedMs() {
+        return sAppCreateElapsedMs;
+    }
+
     @Override
     public void onCreate() {
+        sAppCreateElapsedMs = SystemClock.elapsedRealtime();
         super.onCreate();
         CrashLogHandler.install(this);
         SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(this);

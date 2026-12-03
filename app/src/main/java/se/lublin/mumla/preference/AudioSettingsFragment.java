@@ -8,6 +8,7 @@ import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.audiofx.AcousticEchoCanceler;
 import android.os.Bundle;
+import android.util.Log;
 
 import androidx.preference.ListPreference;
 import androidx.preference.PreferenceCategory;
@@ -19,8 +20,11 @@ import java.util.List;
 
 import se.lublin.mumla.R;
 import se.lublin.mumla.Settings;
+import se.lublin.mumla.app.UiBackgroundExecutor;
 
 public class AudioSettingsFragment extends MumlaPreferenceFragment {
+    private static final String TAG = AudioSettingsFragment.class.getName();
+
     @Override
     public void onCreatePreferences(Bundle savedInstanceState, String rootKey) {
         setPreferencesFromResource(R.xml.settings_audio, rootKey);
@@ -31,15 +35,43 @@ public class AudioSettingsFragment extends MumlaPreferenceFragment {
             return true;
         });
 
-        // Scan each bitrate and determine if the device supports it
-        ListPreference inputQualityPreference = getPreferenceScreen().findPreference(Settings.PREF_INPUT_RATE);
-        String[] bitrateNames = new String[requireNonNull(inputQualityPreference).getEntryValues().length];
-        for (int x = 0; x < bitrateNames.length; x++) {
-            int bitrate = Integer.parseInt(inputQualityPreference.getEntryValues()[x].toString());
-            boolean supported = AudioRecord.getMinBufferSize(bitrate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT) > 0;
-            bitrateNames[x] = bitrate + "Hz" + (supported ? "" : " (unsupported)");
+        // Probe supported sample rates off the main thread so low-end Audio HALs never jank UI
+        final ListPreference inputQualityPreference = getPreferenceScreen().findPreference(Settings.PREF_INPUT_RATE);
+        if (inputQualityPreference != null && inputQualityPreference.getEntryValues() != null) {
+            final CharSequence[] entryValues = inputQualityPreference.getEntryValues();
+            final String[] initialNames = new String[entryValues.length];
+            for (int i = 0; i < entryValues.length; i++) {
+                initialNames[i] = entryValues[i] + "Hz";
+            }
+            inputQualityPreference.setEntries(initialNames);
+
+            UiBackgroundExecutor.execute(() -> {
+                final String[] probedNames = new String[entryValues.length];
+                for (int x = 0; x < probedNames.length; x++) {
+                    int bitrate;
+                    try {
+                        bitrate = Integer.parseInt(entryValues[x].toString());
+                    } catch (NumberFormatException e) {
+                        probedNames[x] = entryValues[x].toString();
+                        continue;
+                    }
+                    boolean supported;
+                    try {
+                        supported = AudioRecord.getMinBufferSize(
+                                bitrate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT) > 0;
+                    } catch (Exception e) {
+                        Log.w(TAG, "AudioRecord.getMinBufferSize failed for " + bitrate, e);
+                        supported = false;
+                    }
+                    probedNames[x] = bitrate + "Hz" + (supported ? "" : " (unsupported)");
+                }
+                UiBackgroundExecutor.postMain(() -> {
+                    if (isAdded()) {
+                        inputQualityPreference.setEntries(probedNames);
+                    }
+                });
+            });
         }
-        inputQualityPreference.setEntries(bitrateNames);
 
         ListPreference echoCancellationPref = findPreference(PREF_ECHO_CANCELLATION_METHOD);
         if (echoCancellationPref != null) {
@@ -60,7 +92,7 @@ public class AudioSettingsFragment extends MumlaPreferenceFragment {
     private void removeListEntry(ListPreference pref, String valueToRemove) {
         List<CharSequence> entries = new ArrayList<>(Arrays.asList(pref.getEntries()));
         List<CharSequence> values = new ArrayList<>(Arrays.asList(pref.getEntryValues()));
-        for (int i = 0; i < values.size(); i++) {
+        for (int i = values.size() - 1; i >= 0; i--) {
             if (values.get(i).toString().equals(valueToRemove)) {
                 entries.remove(i);
                 values.remove(i);

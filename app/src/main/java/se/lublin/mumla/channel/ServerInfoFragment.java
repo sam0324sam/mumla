@@ -21,33 +21,49 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.RemoteException;
+import android.util.Log;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
 
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.TimeUnit;
-
 import se.lublin.humla.IHumlaService;
 import se.lublin.humla.IHumlaSession;
+import se.lublin.humla.model.Server;
 import se.lublin.humla.net.HumlaUDPMessageType;
+import se.lublin.humla.util.HumlaDisconnectedException;
 import se.lublin.mumla.R;
 import se.lublin.mumla.util.HumlaServiceFragment;
 
 /**
  * A fragment that displays known information from the remote server.
- * Created by andrew on 28/08/13.
+ * Uses MainLooper Handler polling instead of spawning a dedicated ScheduledExecutor thread.
  */
 public class ServerInfoFragment extends HumlaServiceFragment {
+    private static final String TAG = ServerInfoFragment.class.getName();
+    private static final long POLL_RATE_MS = 1000L;
 
-    private static final int POLL_RATE = 1000;
+    private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private boolean mPolling = false;
 
-    private ScheduledExecutorService mExecutorService = Executors.newSingleThreadScheduledExecutor();
-    private Handler mHandler = new Handler(Looper.getMainLooper());
-    private ScheduledFuture<?> mPollFuture;
+    private final Runnable mPollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!mPolling) {
+                return;
+            }
+            try {
+                if (isAdded() && isVisible()) {
+                    updateData();
+                }
+            } catch (RemoteException | HumlaDisconnectedException | IllegalStateException e) {
+                Log.d(TAG, "ServerInfo poll skipped: " + e.getMessage());
+            }
+            if (mPolling) {
+                mHandler.postDelayed(this, POLL_RATE_MS);
+            }
+        }
+    };
 
     private TextView mProtocolView;
     private TextView mOSVersionView;
@@ -61,14 +77,14 @@ public class ServerInfoFragment extends HumlaServiceFragment {
     @Override
     public View onCreateView(LayoutInflater inflater, ViewGroup container, Bundle savedInstanceState) {
         View view = inflater.inflate(R.layout.fragment_server_info, container, false);
-        mProtocolView = (TextView) view.findViewById(R.id.server_info_protocol);
-        mOSVersionView = (TextView) view.findViewById(R.id.server_info_os_version);
-        mTCPLatencyView = (TextView) view.findViewById(R.id.server_info_tcp_latency);
-        mUDPLatencyView = (TextView) view.findViewById(R.id.server_info_udp_latency);
-        mHostView = (TextView) view.findViewById(R.id.server_info_host);
-        mMaxBandwidthView = (TextView) view.findViewById(R.id.server_info_max_bandwidth);
-        mCurrentBandwidthView = (TextView) view.findViewById(R.id.server_info_current_bandwidth);
-        mCodecView = (TextView) view.findViewById(R.id.server_info_codec);
+        mProtocolView = view.findViewById(R.id.server_info_protocol);
+        mOSVersionView = view.findViewById(R.id.server_info_os_version);
+        mTCPLatencyView = view.findViewById(R.id.server_info_tcp_latency);
+        mUDPLatencyView = view.findViewById(R.id.server_info_udp_latency);
+        mHostView = view.findViewById(R.id.server_info_host);
+        mMaxBandwidthView = view.findViewById(R.id.server_info_max_bandwidth);
+        mCurrentBandwidthView = view.findViewById(R.id.server_info_current_bandwidth);
+        mCodecView = view.findViewById(R.id.server_info_codec);
         return view;
     }
 
@@ -76,19 +92,22 @@ public class ServerInfoFragment extends HumlaServiceFragment {
      * Updates the info from the service.
      */
     public void updateData() throws RemoteException {
-        if(getService() == null || !getService().isConnected())
+        if (!isAdded() || getService() == null || !getService().isConnected()) {
             return;
+        }
 
         IHumlaSession session = getService().HumlaSession();
+        Server target = getService().getTargetServer();
 
         mProtocolView.setText(getString(R.string.server_info_protocol, session.getServerRelease()));
         mOSVersionView.setText(getString(R.string.server_info_version, session.getServerOSName(), session.getServerOSVersion()));
-        mTCPLatencyView.setText(getString(R.string.server_info_latency, (float)session.getTCPLatency()*Math.pow(10, -3)));
-        mUDPLatencyView.setText(getString(R.string.server_info_latency, (float)session.getUDPLatency()*Math.pow(10, -3)));
-        // TODO SRV note also getHost,Port?
-        mHostView.setText(getString(R.string.server_info_host,
-                getService().getTargetServer().getSrvHost(),
-                getService().getTargetServer().getSrvPort()));
+        mTCPLatencyView.setText(getString(R.string.server_info_latency, (float) session.getTCPLatency() * 1e-3f));
+        mUDPLatencyView.setText(getString(R.string.server_info_latency, (float) session.getUDPLatency() * 1e-3f));
+        if (target != null) {
+            mHostView.setText(getString(R.string.server_info_host,
+                    target.getSrvHost(),
+                    target.getSrvPort()));
+        }
 
         String codecName = "<null>";
         HumlaUDPMessageType codecType = session.getCodec();
@@ -111,42 +130,51 @@ public class ServerInfoFragment extends HumlaServiceFragment {
             }
         }
 
-        mMaxBandwidthView.setText(getString(R.string.server_info_max_bandwidth, (float)session.getMaxBandwidth()/1000f));
-        mCurrentBandwidthView.setText(getString(R.string.server_info_current_bandwidth, (float)session.getCurrentBandwidth()/1000f));
+        mMaxBandwidthView.setText(getString(R.string.server_info_max_bandwidth, (float) session.getMaxBandwidth() / 1000f));
+        mCurrentBandwidthView.setText(getString(R.string.server_info_current_bandwidth, (float) session.getCurrentBandwidth() / 1000f));
         mCodecView.setText(getString(R.string.server_info_codec, codecName));
     }
 
-    @Override
-    public void onServiceBound(IHumlaService service) {
-        // wow this is ugly
-        mPollFuture = mExecutorService.scheduleAtFixedRate(new Runnable() {
-            @Override
-            public void run() {
-                mHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        try {
-                            if(isVisible()) updateData();
-                        } catch (RemoteException e) {
-                            e.printStackTrace();
-                        }
-                    }
-                });
-            }
-        }, 0, POLL_RATE, TimeUnit.MILLISECONDS);
+    private void startPolling() {
+        if (!mPolling) {
+            mPolling = true;
+            mHandler.removeCallbacks(mPollRunnable);
+            mHandler.post(mPollRunnable);
+        }
+    }
+
+    private void stopPolling() {
+        mPolling = false;
+        mHandler.removeCallbacks(mPollRunnable);
     }
 
     @Override
-    public void onServiceUnbound() {
-        if (mPollFuture != null) {
-            mPollFuture.cancel(true);
-            mPollFuture = null;
+    public void onStart() {
+        super.onStart();
+        if (getService() != null) {
+            startPolling();
         }
     }
 
     @Override
+    public void onStop() {
+        stopPolling();
+        super.onStop();
+    }
+
+    @Override
+    public void onServiceBound(IHumlaService service) {
+        startPolling();
+    }
+
+    @Override
+    public void onServiceUnbound() {
+        stopPolling();
+    }
+
+    @Override
     public void onDestroy() {
+        stopPolling();
         super.onDestroy();
-        mExecutorService.shutdownNow();
     }
 }

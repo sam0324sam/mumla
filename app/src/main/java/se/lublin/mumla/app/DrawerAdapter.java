@@ -19,6 +19,7 @@ package se.lublin.mumla.app;
 
 import android.content.Context;
 import android.graphics.PorterDuff;
+import android.graphics.drawable.Drawable;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
@@ -37,15 +38,8 @@ public class DrawerAdapter extends ArrayAdapter<DrawerAdapter.DrawerRow> {
      * Provides context for the drawer module.
      */
     public interface DrawerDataProvider {
-
-        /**
-         * @return true if connected, false otherwise.
-         */
-        public boolean isConnected();
-        /**
-         * @return The name of the connected server. If not connected, then null.
-         */
-        public String getConnectedServerName();
+        boolean isConnected();
+        String getConnectedServerName();
     }
 
     // Drawer rows, integer value is id
@@ -60,8 +54,6 @@ public class DrawerAdapter extends ArrayAdapter<DrawerAdapter.DrawerRow> {
     private static final int HEADER_TYPE = 0;
     private static final int ITEM_TYPE = 1;
 
-    // TODO clean this up.
-
     public static class DrawerRow {
         int id;
         String title;
@@ -73,7 +65,6 @@ public class DrawerAdapter extends ArrayAdapter<DrawerAdapter.DrawerRow> {
     }
 
     public static class DrawerHeader extends DrawerRow {
-
         public DrawerHeader(int id, String title) {
             super(id, title);
         }
@@ -88,7 +79,7 @@ public class DrawerAdapter extends ArrayAdapter<DrawerAdapter.DrawerRow> {
         }
     }
 
-    private DrawerDataProvider mProvider;
+    private final DrawerDataProvider mProvider;
 
     public DrawerAdapter(Context context, DrawerDataProvider provider) {
         super(context, 0);
@@ -105,46 +96,44 @@ public class DrawerAdapter extends ArrayAdapter<DrawerAdapter.DrawerRow> {
     public View getView(int position, View convertView, ViewGroup parent) {
         View v = convertView;
         int viewType = getItemViewType(position);
-        if(v == null) {
-            if(viewType == HEADER_TYPE)
+        if (v == null) {
+            if (viewType == HEADER_TYPE) {
                 v = LayoutInflater.from(getContext()).inflate(R.layout.list_drawer_header, parent, false);
-            else if(viewType == ITEM_TYPE)
+                v.setTag(new HeaderHolder(v));
+            } else {
                 v = LayoutInflater.from(getContext()).inflate(R.layout.list_drawer_item, parent, false);
-
+                v.setTag(new ItemHolder(v));
+            }
         }
 
-        if(viewType == HEADER_TYPE) {
+        if (viewType == HEADER_TYPE) {
             DrawerHeader header = (DrawerHeader) getItem(position);
-            TextView title = (TextView) v.findViewById(R.id.drawer_header_title);
-
-            switch((int) getItemId(position)) {
-                case HEADER_CONNECTED_SERVER:
-                    if (mProvider.isConnected()) {
-                        title.setText(mProvider.getConnectedServerName());
-                    } else {
-                        title.setText(header.title);
-                    }
-                    break;
-                default:
-                    title.setText(header.title);
-                    break;
+            HeaderHolder holder = (HeaderHolder) v.getTag();
+            if (header != null) {
+                if ((int) getItemId(position) == HEADER_CONNECTED_SERVER && mProvider.isConnected()) {
+                    holder.title.setText(mProvider.getConnectedServerName());
+                } else {
+                    holder.title.setText(header.title);
+                }
             }
-        } else if(viewType == ITEM_TYPE) {
+        } else if (viewType == ITEM_TYPE) {
             DrawerItem item = (DrawerItem) getItem(position);
-            TextView title = (TextView) v.findViewById(R.id.drawer_item_title);
-            ImageView icon = (ImageView) v.findViewById(R.id.drawer_item_icon);
-            title.setText(item.title);
-            icon.setImageResource(item.icon);
+            ItemHolder holder = (ItemHolder) v.getTag();
+            if (item != null) {
+                holder.title.setText(item.title);
+                holder.icon.setImageResource(item.icon);
 
-            boolean enabled = isEnabled(position);
+                boolean enabled = isEnabled(position);
 
-            // Set text and icon color+alpha based on enabled/disabled state
-            int textColor = title.getCurrentTextColor();
-            textColor &= 0x00FFFFFF; // Clear alpha bits
-            textColor |= enabled ? 0xFF000000 : 0x55000000; // Set alpha bits depending on whether the state is enabled or disabled
-            title.setTextColor(textColor);
-            icon.setColorFilter(textColor, PorterDuff.Mode.MULTIPLY);
-
+                int textColor = holder.title.getCurrentTextColor();
+                textColor &= 0x00FFFFFF;
+                textColor |= enabled ? 0xFF000000 : 0x55000000;
+                holder.title.setTextColor(textColor);
+                Drawable d = holder.icon.getDrawable();
+                if (d != null) {
+                    d.mutate().setColorFilter(textColor, PorterDuff.Mode.MULTIPLY);
+                }
+            }
         }
 
         return v;
@@ -152,13 +141,14 @@ public class DrawerAdapter extends ArrayAdapter<DrawerAdapter.DrawerRow> {
 
     @Override
     public long getItemId(int position) {
-        return getItem(position).id;
+        DrawerRow row = getItem(position);
+        return row != null ? row.id : -1L;
     }
 
     public DrawerRow getItemWithId(int id) {
-        for(int x=0;x<getCount();x++) {
+        for (int x = 0; x < getCount(); x++) {
             DrawerRow row = getItem(x);
-            if(row.id == id) return row;
+            if (row != null && row.id == id) return row;
         }
         return null;
     }
@@ -166,13 +156,11 @@ public class DrawerAdapter extends ArrayAdapter<DrawerAdapter.DrawerRow> {
     @Override
     public boolean isEnabled(int position) {
         int viewType = getItemViewType(position);
-        if(viewType == ITEM_TYPE) {
+        if (viewType == ITEM_TYPE) {
             switch ((int) getItemId(position)) {
                 case ITEM_SERVER:
                 case ITEM_INFO:
                     return mProvider.isConnected();
-//                case ITEM_LAN:
-//                    return false;
                 default:
                     return true;
             }
@@ -183,15 +171,31 @@ public class DrawerAdapter extends ArrayAdapter<DrawerAdapter.DrawerRow> {
     @Override
     public int getItemViewType(int position) {
         Object item = getItem(position);
-        if(item instanceof DrawerHeader)
+        if (item instanceof DrawerHeader)
             return HEADER_TYPE;
-        else if(item instanceof DrawerItem)
-            return ITEM_TYPE;
         return ITEM_TYPE;
     }
 
     @Override
     public int getViewTypeCount() {
         return 2;
+    }
+
+    private static final class HeaderHolder {
+        final TextView title;
+
+        HeaderHolder(View v) {
+            title = v.findViewById(R.id.drawer_header_title);
+        }
+    }
+
+    private static final class ItemHolder {
+        final TextView title;
+        final ImageView icon;
+
+        ItemHolder(View v) {
+            title = v.findViewById(R.id.drawer_item_title);
+            icon = v.findViewById(R.id.drawer_item_icon);
+        }
     }
 }

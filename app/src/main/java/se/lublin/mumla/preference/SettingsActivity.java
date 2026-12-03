@@ -1,13 +1,12 @@
 package se.lublin.mumla.preference;
 
-import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Bundle;
+import android.util.Log;
 
 import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.Nullable;
-import androidx.appcompat.app.AppCompatActivity;
 import androidx.appcompat.widget.Toolbar;
 import androidx.fragment.app.Fragment;
 import androidx.preference.Preference;
@@ -15,23 +14,19 @@ import androidx.preference.PreferenceManager;
 
 import se.lublin.mumla.R;
 import se.lublin.mumla.Settings;
+import se.lublin.mumla.app.BaseClarityActivity;
 import se.lublin.mumla.app.DrawerAdapter;
 import se.lublin.mumla.app.MumlaActivity;
+import se.lublin.mumla.telemetry.TelemetryStore;
 import se.lublin.mumla.util.DisplayClarityHelper;
 
-public class SettingsActivity extends AppCompatActivity implements SharedPreferences.OnSharedPreferenceChangeListener {
-
-    @Override
-    protected void attachBaseContext(Context newBase) {
-        super.attachBaseContext(DisplayClarityHelper.wrapContext(newBase));
-    }
+public class SettingsActivity extends BaseClarityActivity implements SharedPreferences.OnSharedPreferenceChangeListener {
+    private static final String TAG = SettingsActivity.class.getName();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
-        DisplayClarityHelper.applyActivityTheme(this);
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_settings);
-        DisplayClarityHelper.applySafeRendering(this);
 
         PreferenceManager.getDefaultSharedPreferences(this).registerOnSharedPreferenceChangeListener(this);
 
@@ -63,10 +58,11 @@ public class SettingsActivity extends AppCompatActivity implements SharedPrefere
 
         getSupportFragmentManager().setFragmentResultListener("launchFragment", this, (requestKey, result) -> {
             String fragmentClassName = result.getString("fragmentClassName");
-            if (fragmentClassName != null) {
+            if (fragmentClassName != null && !getSupportFragmentManager().isStateSaved()) {
                 try {
-                    Class<?> fragmentClass = Class.forName(fragmentClassName);
-                    Fragment fragment = (Fragment) fragmentClass.newInstance();
+                    Fragment fragment = getSupportFragmentManager()
+                            .getFragmentFactory()
+                            .instantiate(getClassLoader(), fragmentClassName);
                     // Pass it on to the fragment so its onResume can set the title, see MumlaPreferenceFragment
                     fragment.setArguments(result);
                     getSupportFragmentManager()
@@ -75,7 +71,8 @@ public class SettingsActivity extends AppCompatActivity implements SharedPrefere
                             .addToBackStack(null)
                             .commit();
                 } catch (Exception e) {
-                    e.printStackTrace();
+                    Log.w(TAG, "Failed to launch settings fragment: " + fragmentClassName, e);
+                    TelemetryStore.getInstance(this).recordEvent("UI-501", 10, 0);
                 }
             }
         });
