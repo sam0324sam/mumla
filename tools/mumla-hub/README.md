@@ -11,7 +11,7 @@
 因本服務可直接透過小米路由器 Port Forwarding 暴露於公網，內建以下防護：
 
 1. **Fail-Closed 認證**：
-   - `HUB_TOKEN` 與 `LOG_VIEW_PASSWORD` 均強制至少 **16 字元**；若未設定或過短，所有受保護端點一律拒絕服務回傳 `503 Service Unavailable`。
+   - `HUB_TOKEN` 強制至少 **16 字元**、`LOG_VIEW_PASSWORD` 強制至少 **12 字元**；若未設定或過短，所有受保護端點一律拒絕服務回傳 `503 Service Unavailable`。
 2. **讀寫密鑰分離**：
    - `HUB_TOKEN` **僅供寫入**（`POST /log`、`POST /gps`，填入對講機 `mumla_config.json` 的 `hubToken`）。
    - `LOG_VIEW_PASSWORD` **僅供檢視**（`GET /logs`、`/map`、`/api/gps`、`/api/health`）。
@@ -52,9 +52,9 @@
 ### 1. 設定環境變數與資料夾權限
 ```bash
 cp .env.example .env
-# 編輯 .env，分別產生兩組 >= 16 字元的隨機字串填入 HUB_TOKEN 與 LOG_VIEW_PASSWORD
-# 若從舊版 root 容器升級至非 root 容器，請先確保 ./data 目錄對容器內 mumla 使用者可寫：
-mkdir -p ./data && chmod -R 777 ./data  # 或依容器內 UID/GID 調整 chown
+# 編輯 .env，分別產生隨機字串填入 HUB_TOKEN（>=16字元）與 LOG_VIEW_PASSWORD（>=12字元）
+# 若從舊版 root 容器升級至非 root 容器，請先確保 ./data 目錄對容器內 mumla 使用者（UID 10001）可寫：
+mkdir -p ./data && chown -R 10001:10001 ./data
 docker compose up -d --build
 ```
 
