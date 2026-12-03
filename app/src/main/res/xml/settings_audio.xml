@@ -19,21 +19,6 @@
 
 <PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
-    <ListPreference
-        android:defaultValue="ptt"
-        android:entries="@array/audioInputNames"
-        android:entryValues="@array/audioInputValues"
-        android:key="audioInputMethod"
-        android:summary="@string/audioInputMethodSum"
-        android:title="@string/audioInputMethod"
-        app:iconSpaceReserved="false"/>
-
-    <CheckBoxPreference
-        android:key="handset_mode"
-        android:title="@string/handsetMode"
-        android:summary="@string/handsetModeSum"
-        android:defaultValue="false"
-        app:iconSpaceReserved="false"/>
 
     <se.lublin.mumla.preference.SeekBarDialogPreference
         android:title="@string/audioInputVolume"
@@ -43,20 +28,6 @@
         android:defaultValue="100"
         android:text="%"
         app:iconSpaceReserved="false"/>
-
-    <PreferenceCategory android:title="@string/voiceActivitySettings"
-        android:key="vad_settings"
-        app:iconSpaceReserved="false">
-        <!-- multiplier was previously 0.1, but never made sense, never worked -->
-        <se.lublin.mumla.preference.SeekBarDialogPreference
-            app:multiplier="1"
-            android:defaultValue="50"
-            android:key="vadThreshold"
-            app:max="100"
-            android:summary="@string/detectionThresholdSum"
-            android:title="@string/detectionThreshold"
-            app:iconSpaceReserved="false"/>
-    </PreferenceCategory>
 
     <PreferenceCategory android:title="@string/pttSettings"
         android:key="ptt_settings"
@@ -85,25 +56,10 @@
             android:summary="@string/togglePttSum"
             android:title="@string/togglePtt"
             app:iconSpaceReserved="false"/>
-        <CheckBoxPreference
-            android:defaultValue="false"
-            android:key="half_duplex"
-            android:title="@string/halfDuplex"
-            android:summary="@string/halfDuplexSum"
-            app:iconSpaceReserved="false"/>
     </PreferenceCategory>
+
     <PreferenceCategory android:title="@string/advancedAudio"
         app:iconSpaceReserved="false">
-
-        <!-- TODO add an actual min of 8000hz -->
-        <ListPreference
-            android:key="input_quality"
-            android:defaultValue="48000"
-            android:title="@string/audioSampleRate"
-            android:summary="@string/audioSampleRateSum"
-            android:entries="@array/audioSampleRateValues"
-            android:entryValues="@array/audioSampleRateValues"
-            app:iconSpaceReserved="false"/>
 
         <se.lublin.mumla.preference.SeekBarDialogPreference
             android:key="input_bitrate"
@@ -124,21 +80,5 @@
             android:entries="@array/audio_per_packet_names"
             android:entryValues="@array/audio_per_packet_values"
             app:iconSpaceReserved="false"/>
-
-        <CheckBoxPreference
-            android:key="preprocessor_enabled"
-            android:title="@string/preprocessor_enabled"
-            android:summary="@string/preprocessor_enabled_sum"
-            android:defaultValue="true"
-            app:iconSpaceReserved="false"/>
-
-        <ListPreference
-            android:defaultValue="none"
-            android:entries="@array/echoCancellationNames"
-            android:entryValues="@array/echoCancellationValues"
-            android:key="echo_cancellation_method"
-            android:summary="@string/echoCancellationMethodSum"
-            android:title="@string/echoCancellationMethod"
-            app:iconSpaceReserved="false" />
     </PreferenceCategory>
 </PreferenceScreen>

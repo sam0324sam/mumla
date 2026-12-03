@@ -586,10 +586,8 @@ public class MumlaService extends HumlaService implements
             setSelfMuteDeafState(mSettings.isMuted(), mSettings.isDeafened());
         }
 
-        // Configure proximity sensor
-        if (mSettings.isHandsetMode()) {
-            setProximitySensorOn(true);
-        }
+        // Ensure proximity lock is never left active (handset mode removed)
+        setProximitySensorOn(false);
 
         GpsBeaconManager.getInstance(this).onServerSynchronized();
         RemoteLogUploader.uploadPendingCrashIfAny(this);
@@ -620,34 +618,9 @@ public class MumlaService extends HumlaService implements
         Bundle changedExtras = new Bundle();
         boolean requiresReconnect = false;
         switch (key) {
-            case Settings.PREF_INPUT_METHOD:
-                int inputMethod = mSettings.getHumlaInputMethod();
-                changedExtras.putInt(HumlaService.EXTRAS_TRANSMIT_MODE, inputMethod);
-                break;
-            case Settings.PREF_HANDSET_MODE:
-                setProximitySensorOn(isConnectionEstablished() && mSettings.isHandsetMode());
-                changedExtras.putInt(HumlaService.EXTRAS_AUDIO_STREAM, mSettings.isHandsetMode() ?
-                        AudioManager.STREAM_VOICE_CALL : AudioManager.STREAM_MUSIC);
-                break;
-            case Settings.PREF_THRESHOLD:
-                changedExtras.putFloat(HumlaService.EXTRAS_DETECTION_THRESHOLD,
-                        mSettings.getDetectionThreshold());
-                break;
             case Settings.PREF_AMPLITUDE_BOOST:
                 changedExtras.putFloat(EXTRAS_AMPLITUDE_BOOST,
                         mSettings.getAmplitudeBoostMultiplier());
-                break;
-            case Settings.PREF_HALF_DUPLEX:
-                changedExtras.putInt(HumlaService.EXTRAS_TRANSMIT_MODE, mSettings.getHumlaInputMethod());
-                changedExtras.putBoolean(EXTRAS_HALF_DUPLEX, mSettings.isHalfDuplex());
-                break;
-            case Settings.PREF_PREPROCESSOR_ENABLED:
-                changedExtras.putBoolean(EXTRAS_ENABLE_PREPROCESSOR,
-                        mSettings.isPreprocessorEnabled());
-                break;
-            case Settings.PREF_ECHO_CANCELLATION_METHOD:
-                changedExtras.putString(EXTRAS_ECHO_CANCELLATION_METHOD,
-                        mSettings.getEchoCancellationMethod());
                 break;
             case Settings.PREF_PTT_SOUND:
                 mPTTSoundEnabled = mSettings.isPttSoundEnabled();
@@ -655,14 +628,10 @@ public class MumlaService extends HumlaService implements
             case Settings.PREF_INPUT_QUALITY:
                 changedExtras.putInt(EXTRAS_INPUT_QUALITY, mSettings.getInputQuality());
                 break;
-            case Settings.PREF_INPUT_RATE:
-                changedExtras.putInt(EXTRAS_INPUT_RATE, mSettings.getInputSampleRate());
-                break;
             case Settings.PREF_FRAMES_PER_PACKET:
                 changedExtras.putInt(EXTRAS_FRAMES_PER_PACKET, mSettings.getFramesPerPacket());
                 break;
             case Settings.PREF_CERT_ID:
-            case Settings.PREF_FORCE_TCP:
             case Settings.PREF_USE_TOR:
             case Settings.PREF_DISABLE_OPUS:
                 requiresReconnect = true;

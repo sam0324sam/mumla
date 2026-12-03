@@ -1,34 +1,28 @@
 package se.lublin.mumla.preference;
 
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.util.Log;
 
 import androidx.activity.OnBackPressedCallback;
-import androidx.annotation.Nullable;
 import androidx.appcompat.widget.Toolbar;
 import androidx.fragment.app.Fragment;
 import androidx.preference.Preference;
-import androidx.preference.PreferenceManager;
 
 import se.lublin.mumla.R;
-import se.lublin.mumla.Settings;
 import se.lublin.mumla.app.BaseClarityActivity;
 import se.lublin.mumla.app.DrawerAdapter;
 import se.lublin.mumla.app.MumlaActivity;
 import se.lublin.mumla.telemetry.TelemetryStore;
 import se.lublin.mumla.util.DisplayClarityHelper;
 
-public class SettingsActivity extends BaseClarityActivity implements SharedPreferences.OnSharedPreferenceChangeListener {
+public class SettingsActivity extends BaseClarityActivity {
     private static final String TAG = SettingsActivity.class.getName();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_settings);
-
-        PreferenceManager.getDefaultSharedPreferences(this).registerOnSharedPreferenceChangeListener(this);
 
         Toolbar toolbar = findViewById(R.id.toolbar);
         DisplayClarityHelper.applyCompactToolbar(this, toolbar);
@@ -76,19 +70,6 @@ public class SettingsActivity extends BaseClarityActivity implements SharedPrefe
                 }
             }
         });
-    }
-
-    @Override
-    protected void onDestroy() {
-        PreferenceManager.getDefaultSharedPreferences(this).unregisterOnSharedPreferenceChangeListener(this);
-        super.onDestroy();
-    }
-
-    @Override
-    public void onSharedPreferenceChanged(SharedPreferences sharedPreferences, @Nullable String key) {
-        if (Settings.PREF_LOW_RES_CLARITY_MODE.equals(key)) {
-            recreate();
-        }
     }
 
     public static class RootPreferenceFragment extends MumlaPreferenceFragment {

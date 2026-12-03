@@ -181,13 +181,6 @@ public final class DisplayClarityHelper {
 
     @NonNull
     private static String readClarityModePref(@NonNull Context context) {
-        try {
-            SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
-            String value = prefs.getString(Settings.PREF_LOW_RES_CLARITY_MODE, Settings.LOW_RES_CLARITY_AUTO);
-            return value != null ? value : Settings.LOW_RES_CLARITY_AUTO;
-        } catch (Exception e) {
-            // Safe fallback (e.g. Direct Boot before credential-encrypted storage is unlocked)
-            return Settings.LOW_RES_CLARITY_AUTO;
-        }
+        return Settings.LOW_RES_CLARITY_AUTO;
     }
 }

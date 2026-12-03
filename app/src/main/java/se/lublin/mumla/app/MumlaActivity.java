@@ -23,7 +23,6 @@ import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.ServiceConnection;
-import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.media.AudioManager;
@@ -59,7 +58,6 @@ import androidx.fragment.app.DialogFragment;
 import androidx.fragment.app.Fragment;
 import androidx.fragment.app.FragmentManager;
 import androidx.fragment.app.FragmentTransaction;
-import androidx.preference.PreferenceManager;
 
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 
@@ -109,8 +107,7 @@ import se.lublin.mumla.util.ServerConfigFileManager;
 
 public class MumlaActivity extends BaseClarityActivity implements ListView.OnItemClickListener,
         FavouriteServerListFragment.ServerConnectHandler, HumlaServiceProvider, DatabaseProvider,
-        SharedPreferences.OnSharedPreferenceChangeListener, DrawerAdapter.DrawerDataProvider,
-        ServerEditFragment.ServerEditListener {
+        DrawerAdapter.DrawerDataProvider, ServerEditFragment.ServerEditListener {
     private static final String TAG = MumlaActivity.class.getName();
 
     /**
@@ -457,11 +454,6 @@ public class MumlaActivity extends BaseClarityActivity implements ListView.OnIte
             }
         });
 
-        setStayAwake(mSettings.shouldStayAwake());
-
-        SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(this);
-        preferences.registerOnSharedPreferenceChangeListener(this);
-
         mDatabase = new MumlaSQLiteDatabase(this);
         scheduleBackgroundStartupSync(true);
         AppUpdaterManager.scheduleStartupTasks(this);
@@ -537,8 +529,7 @@ public class MumlaActivity extends BaseClarityActivity implements ListView.OnIte
             }
         }
 
-        setVolumeControlStream(mSettings.isHandsetMode() ?
-                AudioManager.STREAM_VOICE_CALL : AudioManager.STREAM_MUSIC);
+        setVolumeControlStream(AudioManager.STREAM_MUSIC);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true);
@@ -681,8 +672,6 @@ public class MumlaActivity extends BaseClarityActivity implements ListView.OnIte
             mFirstRunGenerateTask.dismissDialogSafely();
             mFirstRunGenerateTask = null;
         }
-        SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(this);
-        preferences.unregisterOnSharedPreferenceChangeListener(this);
         if (mDatabase != null) {
             mDatabase.close();
         }
@@ -996,14 +985,6 @@ public class MumlaActivity extends BaseClarityActivity implements ListView.OnIte
         }
     }
 
-    private void setStayAwake(boolean stayAwake) {
-        if (stayAwake) {
-            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        } else {
-            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        }
-    }
-
     /**
      * Updates the activity to represent the connection state of the given service.
      */
@@ -1121,24 +1102,6 @@ public class MumlaActivity extends BaseClarityActivity implements ListView.OnIte
     @Override
     public void removeServiceFragment(HumlaServiceFragment fragment) {
         mServiceFragments.remove(fragment);
-    }
-
-    @Override
-    public void onSharedPreferenceChanged(SharedPreferences sharedPreferences, @Nullable String key) {
-        if (key == null) {
-            return;
-        }
-        switch (key) {
-            case Settings.PREF_STAY_AWAKE:
-                setStayAwake(mSettings.shouldStayAwake());
-                break;
-            case Settings.PREF_HANDSET_MODE:
-                setVolumeControlStream(mSettings.isHandsetMode() ? AudioManager.STREAM_VOICE_CALL : AudioManager.STREAM_MUSIC);
-                break;
-            case Settings.PREF_LOW_RES_CLARITY_MODE:
-                recreate();
-                break;
-        }
     }
 
     @Override

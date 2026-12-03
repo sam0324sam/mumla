@@ -56,34 +56,6 @@
             app:iconSpaceReserved="false" />
     </PreferenceCategory>
 
-    <CheckBoxPreference
-        android:defaultValue="true"
-        android:key="chatNotify"
-        android:summary="@string/chatNotificationsSum"
-        android:title="@string/chatNotifications"
-        app:iconSpaceReserved="false" />
-
-    <CheckBoxPreference
-        android:key="stay_awake"
-        android:defaultValue="false"
-        android:title="@string/stay_awake"
-        android:summary="@string/stay_awake_sum"
-        app:iconSpaceReserved="false" />
-
-    <CheckBoxPreference
-        android:defaultValue="true"
-        android:key="autoReconnect"
-        android:summary="@string/autoReconnectSum"
-        android:title="@string/autoReconnect"
-        app:iconSpaceReserved="false" />
-
-    <CheckBoxPreference
-        android:defaultValue="false"
-        android:key="forceTcp"
-        android:summary="@string/forceTcpSum"
-        android:title="@string/forceTcp"
-        app:iconSpaceReserved="false" />
-
     <PreferenceCategory
         android:title="@string/pref_timezone_guardian_title"
         app:iconSpaceReserved="false">

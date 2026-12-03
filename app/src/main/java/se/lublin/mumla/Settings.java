@@ -222,12 +222,7 @@ public class Settings {
     }
 
     public String getInputMethod() {
-        String method = preferences.getString(PREF_INPUT_METHOD, ARRAY_INPUT_METHOD_PTT);
-        if (!ARRAY_INPUT_METHODS.contains(method)) {
-            // Default to PTT for dedicated walkie-talkie devices
-            method = ARRAY_INPUT_METHOD_PTT;
-        }
-        return method;
+        return ARRAY_INPUT_METHOD_PTT;
     }
 
     /**
@@ -235,30 +230,16 @@ public class Settings {
      * @return An input method value used to instantiate a Humla service.
      */
     public int getHumlaInputMethod() {
-        String inputMethod = getInputMethod();
-        if (ARRAY_INPUT_METHOD_VOICE.equals(inputMethod)) {
-            return Constants.TRANSMIT_VOICE_ACTIVITY;
-        } else if (ARRAY_INPUT_METHOD_PTT.equals(inputMethod)) {
-            return Constants.TRANSMIT_PUSH_TO_TALK;
-        } else if (ARRAY_INPUT_METHOD_CONTINUOUS.equals(inputMethod)) {
-            return Constants.TRANSMIT_CONTINUOUS;
-        }
-        throw new RuntimeException("Could not convert input method '" + inputMethod + "' to a Humla input method id!");
+        return Constants.TRANSMIT_PUSH_TO_TALK;
     }
 
     public void setInputMethod(String inputMethod) {
-        if (ARRAY_INPUT_METHOD_VOICE.equals(inputMethod) ||
-                ARRAY_INPUT_METHOD_PTT.equals(inputMethod) ||
-                ARRAY_INPUT_METHOD_CONTINUOUS.equals(inputMethod)) {
-            preferences.edit().putString(PREF_INPUT_METHOD, inputMethod).apply();
-        } else {
-            throw new RuntimeException("Invalid input method " + inputMethod);
-        }
+        // Dedicated PoC walkie-talkie mode locks input method to PTT.
+        preferences.edit().putString(PREF_INPUT_METHOD, ARRAY_INPUT_METHOD_PTT).apply();
     }
 
     public int getInputSampleRate() {
-        int rate = parseIntSafe(preferences.getString(Settings.PREF_INPUT_RATE, DEFAULT_RATE), DEFAULT_RATE_INT);
-        return rate > 0 ? rate : DEFAULT_RATE_INT;
+        return DEFAULT_RATE_INT;
     }
 
     public int getInputQuality() {
@@ -335,7 +316,7 @@ public class Settings {
     }
 
     public boolean isChatNotifyEnabled() {
-        return preferences.getBoolean(PREF_CHAT_NOTIFY, DEFAULT_CHAT_NOTIFY);
+        return false;
     }
 
     public boolean isTextToSpeechEnabled() {
@@ -347,11 +328,11 @@ public class Settings {
     }
 
     public boolean isAutoReconnectEnabled() {
-        return preferences.getBoolean(PREF_AUTO_RECONNECT, DEFAULT_AUTO_RECONNECT);
+        return true;
     }
 
     public boolean isTcpForced() {
-        return preferences.getBoolean(PREF_FORCE_TCP, DEFAULT_FORCE_TCP);
+        return false;
     }
 
     public boolean isOpusDisabled() {
@@ -397,11 +378,11 @@ public class Settings {
     }
 
     public boolean isHalfDuplex() {
-        return preferences.getBoolean(PREF_HALF_DUPLEX, DEFAULT_HALF_DUPLEX);
+        return false;
     }
 
     public boolean isHandsetMode() {
-        return preferences.getBoolean(PREF_HANDSET_MODE, DEFAULT_HANDSET_MODE);
+        return false;
     }
 
     public boolean isPttSoundEnabled() {
@@ -409,15 +390,15 @@ public class Settings {
     }
 
     public boolean isPreprocessorEnabled() {
-        return preferences.getBoolean(PREF_PREPROCESSOR_ENABLED, DEFAULT_PREPROCESSOR_ENABLED);
+        return true;
     }
 
     public String getEchoCancellationMethod() {
-        return preferences.getString(PREF_ECHO_CANCELLATION_METHOD, DEFAULT_ECHO_CANCELLATION_METHOD);
+        return DEFAULT_ECHO_CANCELLATION_METHOD;
     }
 
     public boolean shouldStayAwake() {
-        return preferences.getBoolean(PREF_STAY_AWAKE, DEFAULT_STAY_AWAKE);
+        return false;
     }
 
     public void setDefaultCertificateId(long defaultCertificateId) {

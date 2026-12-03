@@ -4,7 +4,6 @@ import static androidx.appcompat.app.AppCompatDelegate.setApplicationLocales;
 import static androidx.core.os.LocaleListCompat.forLanguageTags;
 import static androidx.core.os.LocaleListCompat.getEmptyLocaleList;
 import static se.lublin.mumla.Settings.PREF_LANGUAGE;
-import static se.lublin.mumla.Settings.PREF_THEME;
 
 import android.app.Application;
 import android.content.SharedPreferences;
@@ -39,13 +38,8 @@ public class MumlaApplication extends Application implements SharedPreferences.O
         if (key == null) {
             return;
         }
-        switch (key) {
-            case PREF_LANGUAGE:
-                applyLanguage(preferences);
-                break;
-            case PREF_THEME:
-                applyTheme(preferences);
-                break;
+        if (PREF_LANGUAGE.equals(key)) {
+            applyLanguage(preferences);
         }
     }
 
@@ -64,23 +58,7 @@ public class MumlaApplication extends Application implements SharedPreferences.O
     }
 
     private static void applyTheme(SharedPreferences preferences) {
-        // The "system" and "force*" values are new (see preference_notranslate.xml).
-        // We let other (older) value result in system default theme, and write that
-        // to the preference store.
-        switch (preferences.getString(PREF_THEME, "system")) {
-            case "forceLight":
-                AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_NO);
-                break;
-            case "forceDark":
-                AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_YES);
-                break;
-            case "system":
-                AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM);
-                break;
-            default:
-                AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM);
-                preferences.edit().putString(PREF_THEME, "system").apply();
-                break;
-        }
+        // Dedicated PoC walkie-talkie build locks dark mode for OLED/low-power clarity.
+        AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_YES);
     }
 }

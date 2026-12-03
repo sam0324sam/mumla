@@ -20,24 +20,6 @@
 <PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
     <ListPreference
-        android:key="theme"
-        android:defaultValue="system"
-        android:entries="@array/themeNames"
-        android:entryValues="@array/themeValues"
-        app:useSimpleSummaryProvider="true"
-        android:title="@string/theme"
-        app:iconSpaceReserved="false" />
-
-    <ListPreference
-        android:key="lowResClarityMode"
-        android:defaultValue="auto"
-        android:entries="@array/lowResClarityNames"
-        android:entryValues="@array/lowResClarityValues"
-        app:useSimpleSummaryProvider="true"
-        android:title="@string/low_res_clarity_mode"
-        app:iconSpaceReserved="false" />
-
-    <ListPreference
         app:key="language"
         app:defaultValue="zh-TW"
         app:title="@string/language"
@@ -62,26 +44,4 @@
         android:defaultValue="15"
         android:text=" dp"
         app:iconSpaceReserved="false" />
-
-    <!--
-    <ListPreference
-        android:defaultValue="35"
-        android:entries="@array/rowheightText"
-        android:entryValues="@array/rowheightValues"
-        android:key="channellistrowheight"
-        android:summary="@string/rowheightSum"
-        android:title="@string/rowheight" />
-    <CheckBoxPreference
-        android:defaultValue="false"
-        android:key="colorizechannellist"
-        android:summary="@string/colorizechannelsSum"
-        android:title="@string/colorizechannels" />
-
-    <EditTextPreference
-        android:defaultValue="5"
-        android:inputType="number"
-        android:key="colorthresholdnumusers"
-        android:summary="@string/colorthresholdSum"
-        android:title="@string/colorthreshold" />
-    -->
 </PreferenceScreen>
