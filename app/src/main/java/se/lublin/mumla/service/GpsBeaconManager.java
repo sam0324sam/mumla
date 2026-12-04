@@ -64,10 +64,12 @@ public class GpsBeaconManager {
     public static final long BEACON_INTERVAL_MS = 60 * 1000L;
     public static final long STATIONARY_OUTDOOR_INTERVAL_MS = 5 * 60 * 1000L;
     public static final long STATIONARY_WIFI_DEEP_INTERVAL_MS = 30 * 60 * 1000L;
-    public static final long LOW_BATTERY_INTERVAL_MS = 15 * 60 * 1000L;
+    public static final long LOW_BATTERY_INTERVAL_MS = 5 * 60 * 1000L;
     public static final long CRITICAL_BATTERY_INTERVAL_MS = 30 * 60 * 1000L;
     public static final long COLD_BACKOFF_STEP_MS = 5 * 60 * 1000L;
     public static final long MAX_COLD_BACKOFF_INTERVAL_MS = 15 * 60 * 1000L;
+    public static final long INDOOR_DEEP_BACKOFF_INTERVAL_MS = 30 * 60 * 1000L;
+    private static final int INDOOR_NO_SKY_DEEP_THRESHOLD = 4;
     public static final long XTRA_INJECTION_INTERVAL_MS = 6 * 3600 * 1000L;
     public static final long EPHEMERIS_STALE_MS = 2 * 3600 * 1000L;
     public static final long INITIAL_DELAY_MS = 15 * 1000L;
@@ -113,11 +115,17 @@ public class GpsBeaconManager {
     private Location mLastAccurateLocation;
     private long mLastGpsFixElapsedMs = 0L;
     private int mConsecutiveColdFailures = 0;
+    private int mConsecutiveNoSkyFailures = 0;
     private long mLastXtraInjectionMs = 0L;
     private long mLastPttWakeElapsedMs = 0L;
     private boolean mOutdoorStationary = false;
     private boolean mWifiStationary = false;
     private volatile boolean mHadWifi = false;
+    private boolean mHasLastFallback = false;
+    private double mLastFallbackLat = 0.0;
+    private double mLastFallbackLng = 0.0;
+    private int mLastFallbackBat = -1;
+    private boolean mLastFallbackCharging = false;
 
     private volatile int mLatestBatteryPercent = 100;
     private volatile boolean mLatestIsCharging = false;
@@ -147,6 +155,7 @@ public class GpsBeaconManager {
             mHadWifi = false;
             Log.i(TAG, "Wi-Fi lost for 10s (likely moved outdoors); resetting backoff and triggering GPS fix.");
             mConsecutiveColdFailures = 0;
+            mConsecutiveNoSkyFailures = 0;
             mWifiStationary = false;
             if (isEphemerisStale()) {
                 mLastXtraInjectionMs = 0L;
@@ -340,6 +349,7 @@ public class GpsBeaconManager {
             Log.i(TAG, "PTT activity during GPS backoff (coldFailures=" + mConsecutiveColdFailures
                     + "); resetting backoff and starting GPS fix immediately.");
             mConsecutiveColdFailures = 0;
+            mConsecutiveNoSkyFailures = 0;
             if (isEphemerisStale()) {
                 mLastXtraInjectionMs = 0L;
             }
@@ -369,15 +379,20 @@ public class GpsBeaconManager {
     }
 
     private long computeNextBeaconIntervalMs() {
-        if (!mLatestIsCharging) {
-            if (mLatestBatteryPercent <= 10) return CRITICAL_BATTERY_INTERVAL_MS;
-            if (mLatestBatteryPercent <= 20) return LOW_BATTERY_INTERVAL_MS;
+        if (!mLatestIsCharging && mLatestBatteryPercent <= 10) {
+            return CRITICAL_BATTERY_INTERVAL_MS;
         }
         if (mWifiStationary) {
             return STATIONARY_WIFI_DEEP_INTERVAL_MS;
         }
+        if (mConsecutiveNoSkyFailures >= INDOOR_NO_SKY_DEEP_THRESHOLD) {
+            return INDOOR_DEEP_BACKOFF_INTERVAL_MS;
+        }
         if (mConsecutiveColdFailures > 0) {
             return Math.min(COLD_BACKOFF_STEP_MS * mConsecutiveColdFailures, MAX_COLD_BACKOFF_INTERVAL_MS);
+        }
+        if (!mLatestIsCharging && mLatestBatteryPercent <= 20) {
+            return LOW_BATTERY_INTERVAL_MS;
         }
         if (mOutdoorStationary) {
             return STATIONARY_OUTDOOR_INTERVAL_MS;
@@ -531,14 +546,17 @@ public class GpsBeaconManager {
                 onFixResolved(mActiveCoarseGpsFix, "GPS粗略", effectiveReason);
             } else if (mActiveNetworkFix != null) {
                 mConsecutiveColdFailures++;
+                updateNoSkyFailureCount();
                 onFixResolved(mActiveNetworkFix, "網路定位", effectiveReason);
             } else {
                 mConsecutiveColdFailures++;
+                updateNoSkyFailureCount();
                 Location fallback = getBestLastKnownLocation(lm);
                 if (fallback != null) {
                     onFixResolved(fallback, "最後已知", effectiveReason);
                 } else {
                     Log.w(TAG, "GPS fix timed out with no fallback (coldFailures=" + mConsecutiveColdFailures
+                            + ", noSkyFailures=" + mConsecutiveNoSkyFailures
                             + ", sats=" + mPeakUsedSats + "/" + mPeakVisibleSats
                             + ", sig=" + mPeakSignalSats + ", maxCn0=" + Math.round(mPeakMaxCn0)
                             + ", eph=" + mPeakEphSats + ")");
@@ -550,6 +568,14 @@ public class GpsBeaconManager {
             }
         };
         mMainHandler.postDelayed(mFixTimeoutRunnable, timeoutMs);
+    }
+
+    private void updateNoSkyFailureCount() {
+        if (mPeakSignalSats == 0) {
+            mConsecutiveNoSkyFailures++;
+        } else {
+            mConsecutiveNoSkyFailures = 0;
+        }
     }
 
     private void acquireFixWakeLock(long maxDurationMs) {
@@ -644,6 +670,7 @@ public class GpsBeaconManager {
                 + ", sig=" + sigSats + ", maxCn0=" + maxCn0 + ", eph=" + ephSats + ")");
         if ("GPS".equals(sourceTag) || "GPS粗略".equals(sourceTag)) {
             mConsecutiveColdFailures = 0;
+            mConsecutiveNoSkyFailures = 0;
             if (mLastAccurateLocation != null) {
                 float dist = mLastAccurateLocation.distanceTo(loc);
                 mOutdoorStationary = dist < STATIONARY_DISTANCE_METERS;
@@ -709,6 +736,24 @@ public class GpsBeaconManager {
         final double alt = hasAlt ? loc.getAltitude() : 0.0;
         final boolean hasAcc = loc.hasAccuracy();
         final float acc = hasAcc ? loc.getAccuracy() : 0f;
+
+        if ("最後已知".equals(sourceTag) && (reasonTag == null || reasonTag.isEmpty())) {
+            if (mHasLastFallback
+                    && Math.abs(lat - mLastFallbackLat) < 1e-5
+                    && Math.abs(lng - mLastFallbackLng) < 1e-5
+                    && bat == mLastFallbackBat
+                    && charging == mLastFallbackCharging) {
+                Log.d(TAG, "Skipping duplicate 最後已知 beacon (same coords & battery=" + bat + "%)");
+                return;
+            }
+            mHasLastFallback = true;
+            mLastFallbackLat = lat;
+            mLastFallbackLng = lng;
+            mLastFallbackBat = bat;
+            mLastFallbackCharging = charging;
+        } else if ("GPS".equals(sourceTag) || "GPS粗略".equals(sourceTag)) {
+            mHasLastFallback = false;
+        }
 
         // Perform JSON serialization, SharedPreferences persistence, and HTTP upload off the main thread
         AppExecutors.io().execute(() -> {
